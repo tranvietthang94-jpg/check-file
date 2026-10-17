@@ -2,6 +2,7 @@ import { useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { useTransferLogStore } from "../state/transferLogStore";
 import { generateReport } from "../lib/tauri";
+import type { ReportFormat } from "../types/report";
 import { Checkbox } from "./ui/Checkbox";
 import { Button } from "./ui/Button";
 import { IconButton } from "./ui/IconButton";
@@ -34,6 +35,7 @@ export function ReportsPanel() {
   const [logoFileName, setLogoFileName] = useState<string | null>(null);
   const [logoError, setLogoError] = useState<string | null>(null);
   const [includeThumbnails, setIncludeThumbnails] = useState(false);
+  const [format, setFormat] = useState<ReportFormat>("html");
   const [logoInputKey, setLogoInputKey] = useState(0);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
@@ -86,6 +88,7 @@ export function ReportsPanel() {
         notes,
         logoDataUrl,
         includeThumbnails,
+        format,
       });
       setStatus(path);
       await openPath(path);
@@ -192,10 +195,24 @@ export function ReportsPanel() {
             />
           </label>
 
+          <label className="flex w-fit flex-col gap-1 text-xs">
+            <span className="text-[10px] uppercase tracking-wide text-neutral-500">Định dạng</span>
+            <select
+              value={format}
+              onChange={(e) => setFormat(e.currentTarget.value as ReportFormat)}
+              className="rounded border border-neutral-700 bg-neutral-950 px-2 py-1 text-xs"
+            >
+              <option value="html">HTML</option>
+              <option value="pdf">PDF</option>
+              <option value="csv">CSV</option>
+              <option value="json">JSON</option>
+            </select>
+          </label>
+
           <Checkbox
             checked={includeThumbnails}
             onChange={(e) => setIncludeThumbnails(e.currentTarget.checked)}
-            label="Kèm ảnh thu nhỏ clip (chậm hơn -- đọc lại tệp tại đích)"
+            label="Kèm ảnh thu nhỏ clip (chỉ HTML, chậm hơn -- đọc lại tệp tại đích)"
           />
 
           <Button
@@ -209,10 +226,7 @@ export function ReportsPanel() {
           </Button>
 
           {status && (
-            <p className="text-[10px] text-neutral-500">
-              Đã lưu tại {status} -- đã mở trong trình duyệt. Dùng In &rarr; Lưu dưới dạng PDF để có
-              bản PDF.
-            </p>
+            <p className="text-[10px] text-neutral-500">Đã lưu tại {status}.</p>
           )}
           {error && <p className="text-[10px] text-red-400">{error}</p>}
         </>

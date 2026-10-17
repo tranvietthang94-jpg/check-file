@@ -194,6 +194,10 @@ pub struct OrganizeSettings {
     /// safer "ask first" behavior).
     #[serde(default)]
     pub auto_continue_on_broken_media: bool,
+    /// Replaces spaces with `_` in the rendered destination path, matching
+    /// OffShoot's `ForceUnderscores` (Linux / NAS names).
+    #[serde(default)]
+    pub force_underscores: bool,
 }
 
 impl Default for OrganizeSettings {
@@ -212,6 +216,7 @@ impl Default for OrganizeSettings {
             auto_label: AutoLabelSettings::default(),
             skip_modification_date_check: false,
             auto_continue_on_broken_media: false,
+            force_underscores: false,
         }
     }
 }
@@ -281,6 +286,75 @@ pub struct TokenContext {
     pub content_oldest: Option<SystemTime>,
     /// User-defined custom tokens for this job. Same for every file.
     pub elements: Vec<ElementDefinition>,
+    /// Card/reel id inferred from the clip or folder name (`A001`).
+    pub reel: String,
+    /// Camera letter inferred from the reel or source label (`A`).
+    pub camera: String,
+}
+
+/// Pulls a reel id and camera letter out of a camera-card path.
+///
+/// ARRI / RED style names start with a camera letter and three reel digits
+/// (`A001C001`, `B012_C003`, `A001R1AB`). The first such component wins. When
+/// the card has no reel folder, the reel falls back to the source label and
+/// the camera to that label's leading letter (`A-Cam` -> `A`), or `A`.
+pub fn infer_reel_and_camera(relative: &Path, source_name: &str) -> (String, String) {
+    let mut reel = None;
+    let mut camera = None;
+    for component in relative.components() {
+        let Component::Normal(raw) = component else {
+            continue;
+        };
+        let name = raw.to_string_lossy();
+        let stem = name.split('.').next().unwrap_or(&name);
+        if let Some((found_reel, found_camera)) = reel_camera_from_stem(stem) {
+            if reel.is_none() {
+                reel = Some(found_reel);
+            }
+            if camera.is_none() {
+                camera = Some(found_camera);
+            }
+        }
+    }
+    let reel = reel.unwrap_or_else(|| sanitize_token_value(source_name));
+    let camera = camera.unwrap_or_else(|| {
+        camera_letter_from_label(source_name).unwrap_or_else(|| "A".to_string())
+    });
+    (reel, camera)
+}
+
+fn reel_camera_from_stem(stem: &str) -> Option<(String, String)> {
+    let bytes = stem.as_bytes();
+    if bytes.len() >= 4
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1].is_ascii_digit()
+        && bytes[2].is_ascii_digit()
+        && bytes[3].is_ascii_digit()
+    {
+        let camera = (bytes[0] as char).to_ascii_uppercase().to_string();
+        let reel = format!(
+            "{camera}{}{}{}",
+            bytes[1] as char, bytes[2] as char, bytes[3] as char
+        );
+        return Some((reel, camera));
+    }
+    None
+}
+
+fn camera_letter_from_label(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    let mut chars = trimmed.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    match chars.next() {
+        None => Some(first.to_ascii_uppercase().to_string()),
+        Some(next) if next == '-' || next == ' ' || next == '_' => {
+            Some(first.to_ascii_uppercase().to_string())
+        }
+        Some(_) => None,
+    }
 }
 
 fn pad(n: u32, width: u8) -> String {
@@ -341,7 +415,32 @@ pub fn render_template(template: &str, ctx: &TokenContext) -> String {
         ("{Filename}".to_string(), ctx.file_stem.clone()),
         ("{File Counter}".to_string(), pad(ctx.counter, 5)),
         ("{File Extension}".to_string(), ctx.file_extension.clone()),
+        ("{Reel}".to_string(), sanitize_token_value(&ctx.reel)),
+        ("{Camera}".to_string(), sanitize_token_value(&ctx.camera)),
+        ("{reel}".to_string(), sanitize_token_value(&ctx.reel)),
+        ("{camera}".to_string(), sanitize_token_value(&ctx.camera)),
+        (
+            "{source}".to_string(),
+            sanitize_token_value(&ctx.source_name),
+        ),
+        (
+            "{counter}".to_string(),
+            pad(ctx.counter, ctx.counter_padding),
+        ),
     ];
+    let job_local: DateTime<Local> = ctx.job_started.into();
+    // The dated form contains the shorter `{date}` prefix, so it has to be
+    // replaced first or `{date:YYYY-MM-DD}` becomes `2020-09-13:YYYY-MM-DD`.
+    tokens.push((
+        "{date:YYYY-MM-DD}".to_string(),
+        job_local.format("%Y-%m-%d").to_string(),
+    ));
+    tokens.push((
+        "{date}".to_string(),
+        job_local.format("%Y-%m-%d").to_string(),
+    ));
+    tokens.push(("{year}".to_string(), format!("{:04}", job_local.year())));
+    tokens.push(("{month}".to_string(), format!("{:02}", job_local.month())));
     tokens.extend(date_tokens("", ctx.job_started));
     tokens.extend(date_tokens("File ", ctx.file_modified));
     tokens.extend(date_tokens(
@@ -413,6 +512,11 @@ pub fn build_destination_path(
     };
 
     let joined = folder.join(file_name);
+    let joined = if settings.force_underscores {
+        PathBuf::from(joined.to_string_lossy().replace(' ', "_"))
+    } else {
+        joined
+    };
     joined
         .components()
         .filter_map(|component| match component {
@@ -560,6 +664,8 @@ mod tests {
             file_modified: local_time(2020, 9, 2, 8, 0, 0),
             content_oldest: None,
             elements: Vec::new(),
+            reel: "A001".to_string(),
+            camera: "A".to_string(),
         };
         overrides(&mut ctx);
         ctx
@@ -576,6 +682,37 @@ mod tests {
     fn renders_source_name_and_padded_counter() {
         let rendered = render_template("{Source Name}_{Counter}", &ctx(|c| c.counter = 7));
         assert_eq!(rendered, "A-Cam_007");
+    }
+
+    #[test]
+    fn offshoot_aliases_render_reel_camera_date_and_source() {
+        let rendered = render_template("{date}/{source}/{reel}/{camera}/{counter}", &ctx(|_| {}));
+        assert_eq!(rendered, "2020-09-13/A-Cam/A001/A/001");
+        let dated = render_template("{date:YYYY-MM-DD}/{year}/{month}", &ctx(|_| {}));
+        assert_eq!(dated, "2020-09-13/2020/09");
+    }
+
+    #[test]
+    fn reel_and_camera_come_from_arri_style_names() {
+        let (reel, camera) = infer_reel_and_camera(Path::new("B012C003_220101_R1AB.mov"), "Card");
+        assert_eq!(reel, "B012");
+        assert_eq!(camera, "B");
+        let (reel, camera) = infer_reel_and_camera(Path::new("CLIP/no-reel.mov"), "A-Cam");
+        assert_eq!(camera, "A");
+        assert_eq!(reel, "A-Cam");
+    }
+
+    #[test]
+    fn force_underscores_replaces_spaces_in_the_destination_path() {
+        let mut settings = OrganizeSettings::default();
+        settings.folder_template = Some("{source}".to_string());
+        settings.force_underscores = true;
+        let path = build_destination_path(
+            Path::new("my clip.mov"),
+            &ctx(|c| c.source_name = "Day Cam".to_string()),
+            &settings,
+        );
+        assert_eq!(path, PathBuf::from("Day_Cam").join("my_clip.mov"));
     }
 
     #[test]

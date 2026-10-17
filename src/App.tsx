@@ -44,7 +44,7 @@ import { Button } from "./components/ui/Button";
 import { IconButton } from "./components/ui/IconButton";
 import { Modal } from "./components/ui/Modal";
 import { DiskContextMenu, type DiskContextMenuItem } from "./components/DiskContextMenu";
-import { ArrowLeftRight, HardDrive, History, Info, Menu, FileText, Settings } from "./components/icons";
+import { ArrowLeftRight, ChevronDown, HardDrive, History, Info, Menu, FileText, Settings } from "./components/icons";
 import { pathLabel, formatBytes } from "./lib/format";
 import { notifyTransfer } from "./lib/notify";
 import type { DiskInfo, Endpoint } from "./types/disk";
@@ -76,6 +76,7 @@ function wildcardMatches(value: string, pattern: string): boolean {
 
 function App() {
   const [view, setView] = useState<"disks" | "transfers">("disks");
+  const [disksCollapsed, setDisksCollapsed] = useState(false);
   const [preferencesOpen, setPreferencesOpen] = useState(false);
   const [preferencesTab, setPreferencesTab] = useState<"general" | "disks" | "organize" | "transfers">("general");
   const [transferLogOpen, setTransferLogOpen] = useState(false);
@@ -165,6 +166,7 @@ function App() {
   const organizeAutoLabel = useOrganizeStore((s) => s.autoLabel);
   const organizeSkipModificationDateCheck = useOrganizeStore((s) => s.skipModificationDateCheck);
   const organizeAutoContinueOnBrokenMedia = useOrganizeStore((s) => s.autoContinueOnBrokenMedia);
+  const organizeForceUnderscores = useOrganizeStore((s) => s.forceUnderscores);
   // Assembled fresh each render from the primitive selections above --
   // deliberately not itself a selector return value, since Zustand's
   // useSyncExternalStore compares each render's snapshot by reference and a
@@ -183,6 +185,7 @@ function App() {
     autoLabel: organizeAutoLabel,
     skipModificationDateCheck: organizeSkipModificationDateCheck,
     autoContinueOnBrokenMedia: organizeAutoContinueOnBrokenMedia,
+    forceUnderscores: organizeForceUnderscores,
   };
 
   useEffect(() => {
@@ -587,7 +590,9 @@ function App() {
   return (
     <main className="min-h-screen bg-neutral-950 p-6 text-neutral-100">
       <div className="mb-6 flex items-center justify-between">
-        <h1 className="text-xl font-semibold">OffloadKit</h1>
+        <h1 data-tauri-drag-region className="text-xl font-semibold">
+          OffloadKit
+        </h1>
         <div className="flex items-center gap-2">
           <div className="flex items-center gap-1 rounded border border-neutral-800 p-1">
             {(
@@ -681,9 +686,13 @@ function App() {
       {view === "disks" ? (
         <div
           data-testid="disks-shell"
-          className="grid grid-cols-[220px_minmax(0,1fr)_220px] gap-0 overflow-hidden"
+          className={
+            disksCollapsed
+              ? "grid min-h-[32rem] grid-cols-[minmax(0,1fr)_2rem_minmax(0,1fr)] gap-0 overflow-hidden"
+              : "grid min-h-[32rem] grid-cols-[220px_minmax(0,1fr)_220px] gap-0 overflow-hidden"
+          }
         >
-          <div data-testid="sources-column" className="min-w-0">
+          <div data-testid="sources-column" className="min-h-0 min-w-0">
             <EndpointList
               title="Nguồn"
               endpoints={sources}
@@ -693,12 +702,28 @@ function App() {
               onPathChange={setSourcePath}
               onBrowse={handleBrowse}
               onDropDisk={addSource}
+              pathDrop="source"
+              onVerifyRequested={() => setView("transfers")}
             />
           </div>
-          <div data-testid="disks-column" className="min-w-0">
-            <DisksPanel onVerifyRequested={() => setView("transfers")} />
-          </div>
-          <div data-testid="destinations-column" className="min-w-0">
+          {disksCollapsed ? (
+            <div className="flex items-start justify-center pt-3">
+              <IconButton
+                aria-label="Hiện ổ đĩa"
+                title="Hiện cột ổ đĩa"
+                icon={<ChevronDown className="h-3.5 w-3.5" />}
+                onClick={() => setDisksCollapsed(false)}
+              />
+            </div>
+          ) : (
+            <div data-testid="disks-column" className="min-h-0 min-w-0">
+              <DisksPanel
+                onVerifyRequested={() => setView("transfers")}
+                onCollapse={() => setDisksCollapsed(true)}
+              />
+            </div>
+          )}
+          <div data-testid="destinations-column" className="min-h-0 min-w-0">
             <EndpointList
               title="Đích"
               endpoints={destinations}
@@ -708,7 +733,9 @@ function App() {
               onPathChange={setDestinationPath}
               usageKind="free"
               onDropDisk={addDestination}
+              pathDrop="destination"
               onReorder={reorderDestinations}
+              onVerifyRequested={() => setView("transfers")}
             />
           </div>
           <ElementsReviewPanel />
@@ -724,6 +751,8 @@ function App() {
             onPathChange={setSourcePath}
             onBrowse={handleBrowse}
             onDropDisk={addSource}
+            pathDrop="source"
+            onVerifyRequested={() => setView("transfers")}
           />
           <div className="flex flex-col gap-6 md:col-span-2">
             <TransfersPanel
@@ -745,7 +774,9 @@ function App() {
             onPathChange={setDestinationPath}
             usageKind="free"
             onDropDisk={addDestination}
+            pathDrop="destination"
             onReorder={reorderDestinations}
+            onVerifyRequested={() => setView("transfers")}
           />
         </div>
       )}

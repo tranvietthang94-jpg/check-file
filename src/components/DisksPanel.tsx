@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { useTileMotion } from "../lib/useTileMotion";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { open as openFolderDialog } from "@tauri-apps/plugin-dialog";
 import { useDisksStore } from "../state/disksStore";
@@ -6,9 +7,11 @@ import { useTransfersStore } from "../state/transfersStore";
 import { useMhlVerifyStore } from "../state/mhlVerifyStore";
 import { useRecentsStore } from "../state/recentsStore";
 import { ejectDisk, renameDisk } from "../lib/tauri";
-import { formatBytes, pathLabel } from "../lib/format";
+import { formatCapacity, pathLabel } from "../lib/format";
+import { setDriveDragGhost } from "../lib/dragGhost";
 import { DISK_DRAG_MIME, ENDPOINT_REMOVE_MIME } from "../lib/dragTypes";
-import { DriveIcon } from "./icons/DriveIcon";
+import { DriveIcon, isCloudDisk } from "./icons/DriveIcon";
+import { NetworkDriveDialog } from "./NetworkDriveDialog";
 import { DiskContextMenu, type DiskContextMenuItem } from "./DiskContextMenu";
 import { Panel } from "./ui/Panel";
 import { SectionHeading } from "./ui/SectionHeading";
@@ -17,10 +20,12 @@ import { IconButton } from "./ui/IconButton";
 import {
   ArrowRightLeft,
   ArrowUpFromLine,
+  CircleOff,
   EyeOff,
   ExternalLink,
   FolderInput,
   FolderOutput,
+  ChevronUp,
   HardDrive,
   Menu,
   Pencil,
@@ -36,6 +41,8 @@ interface DisksPanelProps {
    * a disk's context menu, since that's where the Verify MHL results panel
    * lives -- optional so the component still works standalone/in tests. */
   onVerifyRequested?: () => void;
+  /** Hides the center disk column. Omitted outside the three-column shell. */
+  onCollapse?: () => void;
 }
 
 function isDiskBusy(disk: DiskInfo, jobs: TransferJob[]): boolean {
@@ -47,7 +54,7 @@ function isDiskBusy(disk: DiskInfo, jobs: TransferJob[]): boolean {
   );
 }
 
-export function DisksPanel({ onVerifyRequested }: DisksPanelProps) {
+export function DisksPanel({ onVerifyRequested, onCollapse }: DisksPanelProps) {
   const disks = useDisksStore((s) => s.disks);
   const sources = useDisksStore((s) => s.sources);
   const destinations = useDisksStore((s) => s.destinations);
@@ -80,6 +87,7 @@ export function DisksPanel({ onVerifyRequested }: DisksPanelProps) {
   const [renamingDiskId, setRenamingDiskId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [renameError, setRenameError] = useState<Record<string, string>>({});
+  const [networkDialog, setNetworkDialog] = useState<null | "map" | "disconnect">(null);
   const contextMenuReturnFocusRef = useRef<HTMLElement | null>(null);
   const labelReturnFocusRef = useRef<Record<string, HTMLButtonElement | null>>({});
 
@@ -157,6 +165,15 @@ export function DisksPanel({ onVerifyRequested }: DisksPanelProps) {
     addRecentDestination(folder);
   }
 
+  function markDiskUnused(diskId: string) {
+    for (const source of sources) {
+      if (source.diskId === diskId) removeSource(source.id);
+    }
+    for (const destination of destinations) {
+      if (destination.diskId === diskId) removeDestination(destination.id);
+    }
+  }
+
   async function verifyOtherFolder() {
     const folder = await openFolderDialog({ directory: true });
     if (!folder || Array.isArray(folder)) return;
@@ -232,8 +249,15 @@ export function DisksPanel({ onVerifyRequested }: DisksPanelProps) {
         disabled: isDestination,
       },
       {
+        label: "Đặt làm không dùng",
+        icon: <CircleOff className={iconClass} />,
+        onSelect: () => markDiskUnused(disk.id),
+        disabled: !assigned,
+      },
+      {
         label: "Nối tiếp từ",
         icon: <ArrowRightLeft className={iconClass} />,
+        separatorBefore: true,
         disabled: cascadeFromCandidates.length === 0,
         children: cascadeFromCandidates.map((d) => ({
           label:
@@ -280,6 +304,17 @@ export function DisksPanel({ onVerifyRequested }: DisksPanelProps) {
       icon: <ExternalLink className={iconClass} />,
       onSelect: () => revealItemInDir(disk.mountPoint).catch(console.error),
     });
+    items.push({
+      label: "Ánh xạ ổ mạng…",
+      icon: <HardDrive className={iconClass} />,
+      separatorBefore: true,
+      onSelect: () => setNetworkDialog("map"),
+    });
+    items.push({
+      label: "Ngắt ổ mạng…",
+      icon: <ArrowUpFromLine className={iconClass} />,
+      onSelect: () => setNetworkDialog("disconnect"),
+    });
     return items;
   }
 
@@ -289,10 +324,28 @@ export function DisksPanel({ onVerifyRequested }: DisksPanelProps) {
   const availableDisks = visibleDisks.filter(
     (d) => !sources.some((s) => s.diskId === d.id) && !destinations.some((dest) => dest.diskId === d.id),
   );
+  const tileGridRef = useRef<HTMLUListElement>(null);
+  useTileMotion(
+    tileGridRef,
+    availableDisks.map((disk) => disk.id),
+  );
 
   return (
-    <Panel as="section" className="flex flex-col gap-2 p-3">
-      <SectionHeading>Ổ đĩa</SectionHeading>
+    <Panel as="section" className="flex h-full min-h-[32rem] flex-col gap-2 border-transparent bg-transparent p-3 shadow-none">
+      <SectionHeading
+        action={
+          onCollapse ? (
+            <IconButton
+              aria-label="Thu gọn ổ đĩa"
+              title="Thu gọn cột ổ đĩa"
+              icon={<ChevronUp className="h-3.5 w-3.5" />}
+              onClick={onCollapse}
+            />
+          ) : undefined
+        }
+      >
+        Ổ đĩa
+      </SectionHeading>
       {disks.length === 0 && (
         <EmptyState icon={<HardDrive className="h-5 w-5" />}>Không phát hiện ổ đĩa nào.</EmptyState>
       )}
@@ -307,6 +360,7 @@ export function DisksPanel({ onVerifyRequested }: DisksPanelProps) {
         </EmptyState>
       )}
       <ul
+        ref={tileGridRef}
         data-testid="available-disk-grid"
         onDragOver={(e) => {
           if (!e.dataTransfer.types.includes(ENDPOINT_REMOVE_MIME)) return;
@@ -328,11 +382,13 @@ export function DisksPanel({ onVerifyRequested }: DisksPanelProps) {
               as="li"
               key={disk.id}
               data-testid="available-disk-card"
+              data-tile-id={disk.id}
               tabIndex={0}
               draggable
               onDragStart={(e) => {
                 e.dataTransfer.setData(DISK_DRAG_MIME, disk.id);
                 e.dataTransfer.effectAllowed = "copy";
+                setDriveDragGhost(e, disk.name);
               }}
               onContextMenu={(e) => {
                 e.preventDefault();
@@ -354,7 +410,11 @@ export function DisksPanel({ onVerifyRequested }: DisksPanelProps) {
                     setContextMenu({ x: rect.right - 200, y: rect.bottom + 4, diskId: disk.id });
                   }}
                 />
-                <DriveIcon removable={disk.isRemovable} className="h-12 w-12 text-neutral-400" />
+                <DriveIcon
+                  removable={disk.isRemovable}
+                  cloud={isCloudDisk(disk)}
+                  className="h-16 w-16 text-neutral-300"
+                />
                 {editingLabelDiskId === disk.id ? (
                   <input
                     autoFocus
@@ -390,8 +450,8 @@ export function DisksPanel({ onVerifyRequested }: DisksPanelProps) {
                     {sources.find((s) => s.diskId === disk.id)?.label || disk.name}
                   </button>
                 )}
-                <span className="truncate text-[10px] text-neutral-500">
-                  {formatBytes(disk.availableBytes)} / {formatBytes(disk.totalBytes)}
+                <span className="truncate text-[11px] text-neutral-400">
+                  {formatCapacity(disk.totalBytes)}
                 </span>
                 {renamingDiskId === disk.id && (
                   <input
@@ -432,6 +492,9 @@ export function DisksPanel({ onVerifyRequested }: DisksPanelProps) {
             requestAnimationFrame(() => contextMenuReturnFocusRef.current?.focus());
           }}
         />
+      )}
+      {networkDialog && (
+        <NetworkDriveDialog mode={networkDialog} onClose={() => setNetworkDialog(null)} />
       )}
     </Panel>
   );

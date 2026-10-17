@@ -85,3 +85,61 @@ test("destination reorder shows an insertion marker and moves after the target m
   await expect(cards.nth(1)).toContainText("KHANH VAN");
   await expect(cards.nth(2)).toContainText("Local Disk I");
 });
+
+async function dispatchExplorerDrop(
+  page: import("@playwright/test").Page,
+  targetTestId: string,
+  uriList: string,
+  phase: "dragover" | "drop",
+) {
+  await page.getByTestId(targetTestId).evaluate(
+    (target, payload) => {
+      const transfer = new DataTransfer();
+      transfer.setData("text/uri-list", payload.uriList);
+      const event = new DragEvent(payload.phase, {
+        bubbles: true,
+        cancelable: true,
+        dataTransfer: transfer,
+        clientX: 48,
+        clientY: 72,
+      });
+      target.dispatchEvent(event);
+    },
+    { uriList, phase },
+  );
+}
+
+test("dropping Explorer URIs adds a source selection and rejects several destination files", async ({ page }) => {
+  await dispatchExplorerDrop(
+    page,
+    "sources-drop-zone",
+    "file:///F:/Footage/A001.mov\r\nfile:///F:/Footage/CARD_B\r\n",
+    "dragover",
+  );
+  await expect(page.getByTestId("explorer-drag-adorner")).toHaveText("Thả để thêm vào Nguồn");
+
+  await dispatchExplorerDrop(
+    page,
+    "sources-drop-zone",
+    "file:///F:/Footage/A001.mov\r\nfile:///F:/Footage/CARD_B\r\n",
+    "drop",
+  );
+  await expect(page.getByTestId("explorer-drag-adorner")).toHaveCount(0);
+  await expect(page.getByTestId("source-endpoint-card")).toHaveCount(1);
+  await expect(page.getByTestId("source-endpoint-card")).toContainText("Footage");
+
+  await dispatchExplorerDrop(
+    page,
+    "destinations-drop-zone",
+    "file:///E:/Backup/A001.mov\r\nfile:///E:/Backup/A002.mov\r\n",
+    "drop",
+  );
+  await expect(page.getByTestId("explorer-drop-message")).toHaveText(
+    "Đích phải là một thư mục. Hãy thả đúng một thư mục.",
+  );
+  await expect(page.getByTestId("destination-endpoint-card")).toHaveCount(1);
+
+  await dispatchExplorerDrop(page, "destinations-drop-zone", "file:///E:/Backup", "drop");
+  await expect(page.getByTestId("destination-endpoint-card")).toHaveCount(2);
+  await expect(page.getByTestId("destination-endpoint-card").last()).toContainText("Backup");
+});

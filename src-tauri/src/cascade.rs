@@ -10,7 +10,9 @@ use crate::source_selection::SourceSelection;
 pub const GROUP_JOB_ADDED_EVENT: &str = "transfer-group-job-added";
 
 /// How a source fans out to multiple destinations.
-/// - `Parallel`: every destination copies directly from the original source.
+/// - `Parallel`: every destination is written from one shared read of the
+///   source, unless queue mode is Single Destination (those jobs must run
+///   one after another, so each re-reads).
 /// - `Cascade`: the source is read once into the first ("primary") destination,
 ///   then the remaining destinations copy from that primary instead of the
 ///   original source -- useful when the source is a slow card reader and the
@@ -153,6 +155,113 @@ fn spawn_job<R: Runtime>(
     job_id
 }
 
+fn spawn_fanout<R: Runtime>(
+    app_handle: &AppHandle<R>,
+    group_id: &str,
+    source: &std::path::Path,
+    source_selection: Option<SourceSelection>,
+    destinations: Vec<PathBuf>,
+    options: copy_engine::TransferOptions,
+) {
+    let mut lanes = Vec::with_capacity(destinations.len());
+    for destination in destinations {
+        let job_id = Uuid::new_v4().to_string();
+        let cancel_flag = app_handle.state::<JobRegistry>().register(job_id.clone());
+        let _ = app_handle.emit(
+            GROUP_JOB_ADDED_EVENT,
+            GroupJobAddedPayload {
+                group_id: group_id.to_string(),
+                job_id: job_id.clone(),
+                source: source.display().to_string(),
+                destination: destination.display().to_string(),
+                hop: 1,
+                source_volume_signature: crate::disks::volume_signature(
+                    &source.display().to_string(),
+                ),
+                selected_paths: source_selection.as_ref().map(|selection| {
+                    selection
+                        .selected_paths()
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect()
+                }),
+            },
+        );
+        lanes.push(crate::fanout::FanoutLane {
+            job_id,
+            destination,
+            cancel_flag,
+        });
+    }
+
+    let app_handle_thread = app_handle.clone();
+    let group_id_thread = group_id.to_string();
+    let source = source.to_path_buf();
+    std::thread::spawn(move || {
+        let Some(leader) = lanes.first() else {
+            return;
+        };
+        let admitted = app_handle_thread.state::<JobRegistry>().wait_for_turn(
+            &leader.job_id,
+            &group_id_thread,
+            &leader.cancel_flag,
+        );
+        if !admitted {
+            for lane in &lanes {
+                let _ = app_handle_thread.emit(
+                    copy_engine::CANCELLED_EVENT,
+                    copy_engine::CancelledPayload {
+                        job_id: lane.job_id.clone(),
+                    },
+                );
+                app_handle_thread
+                    .state::<JobRegistry>()
+                    .remove(&lane.job_id);
+            }
+            return;
+        }
+        for lane in lanes.iter().skip(1) {
+            app_handle_thread
+                .state::<JobRegistry>()
+                .admit_alongside(&lane.job_id, &group_id_thread);
+        }
+
+        let started_at = std::time::SystemTime::now();
+        let sinks: Vec<copy_engine::TauriProgressSink<'_, R>> = lanes
+            .iter()
+            .map(|lane| copy_engine::TauriProgressSink {
+                app_handle: &app_handle_thread,
+                job_id: lane.job_id.clone(),
+                cancel_flag: lane.cancel_flag.clone(),
+            })
+            .collect();
+        let sink_refs: Vec<&dyn copy_engine::ProgressSink> = sinks
+            .iter()
+            .map(|sink| sink as &dyn copy_engine::ProgressSink)
+            .collect();
+        let outcomes = crate::fanout::run_fanout_core(
+            &sink_refs,
+            &lanes,
+            &source,
+            source_selection.as_ref(),
+            &options,
+        );
+        let finished_at = std::time::SystemTime::now();
+        for (lane, outcome) in lanes.iter().zip(outcomes.iter()) {
+            copy_engine::finish_job(
+                &app_handle_thread,
+                &lane.job_id,
+                &source,
+                &lane.destination,
+                &options,
+                started_at,
+                finished_at,
+                outcome,
+            );
+        }
+    });
+}
+
 /// Kicks off a source -> many-destinations transfer. Returns immediately with
 /// a group id; individual jobs (including cascade hop 2, which doesn't exist
 /// yet when this returns) announce themselves via `GROUP_JOB_ADDED_EVENT` so
@@ -180,30 +289,39 @@ pub fn start_transfer_group<R: Runtime>(
 
     match mode {
         TransferGroupMode::Parallel => {
-            // Every destination reads the same source independently -- with
-            // more than one, there's no single point where it's safe to
-            // delete the source without racing the other destination's read.
-            // Move (and the same-volume fast-move rename, which deletes the
-            // source just as surely) only ever applies to the unambiguous
-            // single-destination case.
+            // More than one destination shares a single read of the card,
+            // unless the queue is Single Destination — that mode must not
+            // write every lane at once, so it keeps one job (and one read)
+            // per destination. Move is only safe with exactly one destination.
             let single_destination = destinations.len() == 1;
-            let effective_move = options.move_after_transfer && single_destination;
-            let effective_same_volume_move = options.move_same_volume && single_destination;
-            for destination in destinations {
-                let mut job_options = options.clone();
-                job_options.move_after_transfer = effective_move;
-                job_options.move_same_volume = effective_same_volume_move;
-                spawn_job(
+            let queue_serializes_destinations = app_handle.state::<JobRegistry>().queue_mode()
+                == crate::queue::QueueMode::SingleDestination;
+            let mut job_options = options.clone();
+            job_options.move_after_transfer = options.move_after_transfer && single_destination;
+            job_options.move_same_volume = options.move_same_volume && single_destination;
+            if destinations.len() > 1 && !queue_serializes_destinations {
+                spawn_fanout(
                     &app_handle,
                     &group_id,
-                    SpawnJobRequest {
-                        source: source.clone(),
-                        source_selection: source_selection.clone(),
-                        destination,
-                        hop: 1,
-                        options: job_options,
-                    },
+                    &source,
+                    source_selection.clone(),
+                    destinations,
+                    job_options,
                 );
+            } else {
+                for destination in destinations {
+                    spawn_job(
+                        &app_handle,
+                        &group_id,
+                        SpawnJobRequest {
+                            source: source.clone(),
+                            source_selection: source_selection.clone(),
+                            destination,
+                            hop: 1,
+                            options: job_options.clone(),
+                        },
+                    );
+                }
             }
         }
         TransferGroupMode::Cascade => {

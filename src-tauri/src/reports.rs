@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -7,8 +7,22 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime};
 
+use crate::checksum::ChecksumAlgorithm;
 use crate::metadata;
+use crate::pdf_font::noto_sans;
 use crate::transfer_log::TransferLogEntry;
+
+/// Which file the Reports window writes. Missing values stay HTML so older
+/// clients and saved requests keep the previous behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ReportFormat {
+    #[default]
+    Html,
+    Csv,
+    Pdf,
+    Json,
+}
 
 /// What the user fills in when building a Report from one or more Transfer
 /// Logs -- mirrors OffShoot's Reports feature (logo/title/notes over a
@@ -30,6 +44,10 @@ pub struct ReportRequest {
     /// still present at its destination. Off by default since it can be
     /// slow (spawns ffmpeg per file) for a large card.
     pub include_thumbnails: bool,
+    /// `#[serde(default)]` so a request saved before CSV/PDF/JSON existed
+    /// still renders the HTML report.
+    #[serde(default)]
+    pub format: ReportFormat,
 }
 
 fn escape_html(s: &str) -> String {
@@ -404,9 +422,8 @@ const STYLE: &str = r#"
 "#;
 
 /// Builds a self-contained HTML report (inline CSS, embedded base64 images)
-/// from a set of Transfer Logs -- open it in any browser, or use the
-/// browser's own Print > Save as PDF to get OffShoot's PDF export for free
-/// without this app needing its own PDF renderer.
+/// from a set of Transfer Logs. HTML keeps the full Vietnamese text. PDF is a
+/// separate Helvetica summary because that built-in font cannot draw Vietnamese.
 pub fn generate_report_html(
     entries: &[TransferLogEntry],
     request: &ReportRequest,
@@ -494,11 +511,562 @@ pub fn save_report<R: Runtime>(
         .ok()
         .and_then(|base| metadata::thumbnail_cache_dir(&base).ok());
 
-    let html = generate_report_html(entries, request, cache_dir.as_deref());
-    let file_name = format!("report_{}.html", Local::now().format("%Y%m%d_%H%M%S"));
-    let path = dir.join(file_name);
-    fs::write(&path, html)?;
+    let stamp = Local::now().format("%Y%m%d_%H%M%S");
+    let (bytes, extension) = match request.format {
+        ReportFormat::Html => {
+            let html = generate_report_html(entries, request, cache_dir.as_deref());
+            (html.into_bytes(), "html")
+        }
+        ReportFormat::Csv => (generate_report_csv(entries).into_bytes(), "csv"),
+        ReportFormat::Pdf => (generate_report_pdf(entries, request), "pdf"),
+        ReportFormat::Json => (generate_report_json(entries, request).into_bytes(), "json"),
+    };
+    let path = dir.join(format!("report_{stamp}.{extension}"));
+    fs::write(&path, bytes)?;
     Ok(path)
+}
+
+fn hash_key(algorithm: ChecksumAlgorithm) -> &'static str {
+    match algorithm {
+        ChecksumAlgorithm::Xxh64 => "xxhash64",
+        ChecksumAlgorithm::Xxh3 => "xxhash3",
+        ChecksumAlgorithm::Xxh128 => "xxhash128",
+        ChecksumAlgorithm::Md5 => "md5",
+        ChecksumAlgorithm::Sha1 => "sha1",
+        ChecksumAlgorithm::C4 => "c4",
+    }
+}
+
+fn csv_cell(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+fn append_csv_row(
+    csv: &mut String,
+    entry: &TransferLogEntry,
+    relative: &str,
+    status: &str,
+    checksum: &str,
+    algorithm: &str,
+    message: &str,
+) {
+    csv.push_str(&csv_cell(&entry.source_name));
+    csv.push(',');
+    csv.push_str(&csv_cell(&entry.source));
+    csv.push(',');
+    csv.push_str(&csv_cell(&entry.destination));
+    csv.push(',');
+    csv.push_str(&csv_cell(relative));
+    csv.push(',');
+    csv.push_str(&csv_cell(status));
+    csv.push(',');
+    csv.push_str(&csv_cell(checksum));
+    csv.push(',');
+    csv.push_str(&csv_cell(algorithm));
+    csv.push(',');
+    csv.push_str(&csv_cell(message));
+    csv.push(',');
+    csv.push_str(&csv_cell(&entry.started_at));
+    csv.push(',');
+    csv.push_str(&csv_cell(&entry.finished_at));
+    csv.push('\n');
+}
+
+/// UTF-8 CSV with a leading BOM so Excel keeps non-ASCII paths intact.
+pub fn generate_report_csv(entries: &[TransferLogEntry]) -> String {
+    let mut csv = String::from("\u{feff}");
+    csv.push_str(
+        "source_name,source,destination,relative_path,status,checksum,algorithm,message,started_at,finished_at\n",
+    );
+    for entry in entries {
+        let mut rows = 0usize;
+        for file in &entry.verified_files {
+            append_csv_row(
+                &mut csv,
+                entry,
+                &file.path,
+                "Verified",
+                &file.checksum,
+                hash_key(file.algorithm),
+                "",
+            );
+            rows += 1;
+        }
+        for file in &entry.skipped_files {
+            append_csv_row(&mut csv, entry, &file.path, "Skipped", "", "", "");
+            rows += 1;
+        }
+        for file in &entry.renamed_files {
+            append_csv_row(
+                &mut csv,
+                entry,
+                &file.renamed_to,
+                "Renamed",
+                "",
+                "",
+                &file.original_path,
+            );
+            rows += 1;
+        }
+        for file in &entry.failed_files {
+            append_csv_row(&mut csv, entry, &file.path, "Failed", "", "", &file.message);
+            rows += 1;
+        }
+        for file in &entry.move_delete_failed {
+            append_csv_row(&mut csv, entry, &file.path, "Failed", "", "", &file.message);
+            rows += 1;
+        }
+        for path in &entry.missing_files {
+            append_csv_row(&mut csv, entry, path, "Missing", "", "", "");
+            rows += 1;
+        }
+        if rows == 0 {
+            let status = if entry.cancelled {
+                "Cancelled"
+            } else {
+                "Completed"
+            };
+            append_csv_row(&mut csv, entry, "", status, "", "", "");
+        }
+    }
+    csv
+}
+
+#[derive(Serialize)]
+struct TransferLogDocument {
+    project: ReportProject,
+    sources: Vec<ReportSource>,
+    destinations: Vec<ReportDestination>,
+    files: Vec<ReportFile>,
+    summary: ReportSummary,
+}
+
+#[derive(Serialize)]
+struct ReportProject {
+    title: String,
+    timestamp: String,
+    operator: String,
+    notes: String,
+}
+
+#[derive(Serialize)]
+struct ReportSource {
+    name: String,
+    path: String,
+    total_files: u64,
+    total_bytes: u64,
+}
+
+#[derive(Serialize)]
+struct ReportDestination {
+    name: String,
+    path: String,
+}
+
+#[derive(Serialize)]
+struct ReportFile {
+    relative_path: String,
+    bytes: u64,
+    modified_date: Option<String>,
+    hashes: BTreeMap<String, String>,
+    status: String,
+    duration_seconds: Option<f64>,
+    stills: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ReportSummary {
+    status: String,
+    elapsed_seconds: f64,
+    average_mb_per_second: f64,
+}
+
+fn destination_label(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| path.to_string())
+}
+
+fn entry_elapsed_seconds(entry: &TransferLogEntry) -> f64 {
+    let start = chrono::DateTime::parse_from_rfc3339(&entry.started_at).ok();
+    let end = chrono::DateTime::parse_from_rfc3339(&entry.finished_at).ok();
+    match (start, end) {
+        (Some(start), Some(end)) => {
+            end.signed_duration_since(start).num_milliseconds().max(0) as f64 / 1000.0
+        }
+        _ => 0.0,
+    }
+}
+
+fn document_status(entries: &[TransferLogEntry]) -> &'static str {
+    let trouble = entries.iter().any(|entry| {
+        entry.cancelled
+            || !entry.failed_files.is_empty()
+            || !entry.missing_files.is_empty()
+            || !entry.move_delete_failed.is_empty()
+    });
+    if entries.iter().all(|entry| entry.cancelled) && !entries.is_empty() {
+        "Cancelled"
+    } else if trouble {
+        "CompletedWithErrors"
+    } else {
+        "CompletedWithoutErrors"
+    }
+}
+
+/// JSON shaped like the researched `transfer_log.json`: project, sources,
+/// destinations, files, and summary. Per-file byte size and modified time are
+/// not stored on a transfer log, so those fields stay zero / null instead of
+/// being invented.
+pub fn generate_report_json(entries: &[TransferLogEntry], request: &ReportRequest) -> String {
+    let title = if request.title.trim().is_empty() {
+        "Transfer Report".to_string()
+    } else {
+        request.title.trim().to_string()
+    };
+    let mut sources: Vec<ReportSource> = Vec::new();
+    let mut destinations: Vec<ReportDestination> = Vec::new();
+    let mut files = Vec::new();
+    let mut elapsed = 0.0;
+    let mut bytes = 0u64;
+    for entry in entries {
+        elapsed += entry_elapsed_seconds(entry);
+        bytes += entry.bytes_copied;
+        if let Some(source) = sources
+            .iter_mut()
+            .find(|source| source.path == entry.source)
+        {
+            source.total_files += entry.files_copied;
+            source.total_bytes += entry.bytes_copied;
+        } else {
+            sources.push(ReportSource {
+                name: entry.source_name.clone(),
+                path: entry.source.clone(),
+                total_files: entry.files_copied,
+                total_bytes: entry.bytes_copied,
+            });
+        }
+        if !destinations
+            .iter()
+            .any(|destination| destination.path == entry.destination)
+        {
+            destinations.push(ReportDestination {
+                name: destination_label(&entry.destination),
+                path: entry.destination.clone(),
+            });
+        }
+        for file in &entry.verified_files {
+            let mut hashes = BTreeMap::new();
+            if !file.checksum.is_empty() {
+                hashes.insert(hash_key(file.algorithm).to_string(), file.checksum.clone());
+            }
+            if let (Some(legacy), Some(algorithm)) = (&file.legacy_checksum, file.legacy_algorithm)
+            {
+                hashes.insert(hash_key(algorithm).to_string(), legacy.clone());
+            }
+            files.push(report_file(&file.path, "Verified", hashes));
+        }
+        for file in &entry.skipped_files {
+            files.push(report_file(&file.path, "Skipped", BTreeMap::new()));
+        }
+        for file in &entry.renamed_files {
+            files.push(report_file(&file.renamed_to, "Renamed", BTreeMap::new()));
+        }
+        for file in &entry.failed_files {
+            files.push(report_file(&file.path, "Failed", BTreeMap::new()));
+        }
+        for file in &entry.move_delete_failed {
+            files.push(report_file(&file.path, "Failed", BTreeMap::new()));
+        }
+        for path in &entry.missing_files {
+            files.push(report_file(path, "Missing", BTreeMap::new()));
+        }
+    }
+    let average = if elapsed > 0.0 {
+        (bytes as f64) / 1_000_000.0 / elapsed
+    } else {
+        0.0
+    };
+    let document = TransferLogDocument {
+        project: ReportProject {
+            title,
+            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            operator: String::new(),
+            notes: request.notes.trim().to_string(),
+        },
+        sources,
+        destinations,
+        files,
+        summary: ReportSummary {
+            status: document_status(entries).to_string(),
+            elapsed_seconds: elapsed,
+            average_mb_per_second: average,
+        },
+    };
+    serde_json::to_string_pretty(&document).unwrap_or_else(|_| "{}".to_string())
+}
+
+fn report_file(path: &str, status: &str, hashes: BTreeMap<String, String>) -> ReportFile {
+    ReportFile {
+        relative_path: path.to_string(),
+        bytes: 0,
+        modified_date: None,
+        hashes,
+        status: status.to_string(),
+        duration_seconds: None,
+        stills: Vec::new(),
+    }
+}
+
+fn wrap_pdf_line(line: &str) -> Vec<String> {
+    const WIDTH: usize = 90;
+    if line.chars().count() <= WIDTH {
+        return vec![line.to_string()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for ch in line.chars() {
+        current.push(ch);
+        if current.chars().count() >= WIDTH {
+            lines.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+fn pdf_text_lines(entries: &[TransferLogEntry], request: &ReportRequest) -> Vec<String> {
+    let title = if request.title.trim().is_empty() {
+        "Transfer Report".to_string()
+    } else {
+        request.title.trim().to_string()
+    };
+    let summary = summarize(entries);
+    let mut lines = vec![
+        title,
+        format!("Generated {}", Local::now().format("%Y-%m-%d %H:%M:%S")),
+        String::new(),
+    ];
+    if !request.notes.trim().is_empty() {
+        for note in request.notes.trim().lines() {
+            lines.extend(wrap_pdf_line(note));
+        }
+        lines.push(String::new());
+    }
+    lines.extend(wrap_pdf_line(&format!(
+        "Sources: {}  Destinations: {}  Clips: {}  Size: {}  Failed: {}",
+        summary.sources,
+        summary.destinations,
+        summary.clips,
+        format_bytes(summary.bytes),
+        summary.failed,
+    )));
+    lines.push(String::new());
+    for entry in entries {
+        lines.extend(wrap_pdf_line(&format!(
+            "{} -> {}",
+            entry.source_name, entry.destination
+        )));
+        lines.push(format!(
+            "{} file(s), {}",
+            entry.files_copied,
+            format_bytes(entry.bytes_copied)
+        ));
+        let mut shown = 0usize;
+        for file in &entry.failed_files {
+            if shown >= 12 {
+                break;
+            }
+            lines.push(format!("FAILED {}", file.path));
+            shown += 1;
+        }
+        for path in &entry.missing_files {
+            if shown >= 12 {
+                break;
+            }
+            lines.push(format!("MISSING {path}"));
+            shown += 1;
+        }
+        lines.push(String::new());
+    }
+    lines
+}
+
+enum PdfPart {
+    Dict(String),
+    Stream { extra: String, bytes: Vec<u8> },
+}
+
+/// A real PDF with the embedded OFL Noto Sans face, so Vietnamese text is
+/// stored as glyph ids plus a ToUnicode map instead of WinAnsi `?`.
+pub fn generate_report_pdf(entries: &[TransferLogEntry], request: &ReportRequest) -> Vec<u8> {
+    let font = noto_sans();
+    let lines = pdf_text_lines(entries, request);
+    let pages: Vec<&[String]> = if lines.is_empty() {
+        vec![&[]]
+    } else {
+        lines.chunks(46).collect()
+    };
+    let mut used: BTreeMap<u16, u32> = BTreeMap::new();
+    let mut streams = Vec::with_capacity(pages.len());
+    for page_lines in &pages {
+        let mut stream = String::from("BT\n/F1 11 Tf\n48 760 Td\n14 TL\n");
+        for (index, line) in page_lines.iter().enumerate() {
+            if index > 0 {
+                stream.push_str("T*\n");
+            }
+            stream.push_str(&pdf_glyph_show(font, line, &mut used));
+        }
+        stream.push_str("ET\n");
+        streams.push(stream);
+    }
+
+    let page_count = streams.len();
+    let first_page_id = 8;
+    let mut kids = String::from("[");
+    for index in 0..page_count {
+        if index > 0 {
+            kids.push(' ');
+        }
+        kids.push_str(&format!("{} 0 R", first_page_id + index * 2));
+    }
+    kids.push(']');
+
+    let mut widths = String::from("[");
+    for (glyph, _) in &used {
+        widths.push_str(&format!(" {glyph} [{}]", font.width(*glyph)));
+    }
+    widths.push_str(" ]");
+    let bbox = font.bbox();
+    let font_bytes = font.bytes();
+
+    let mut parts = vec![
+        PdfPart::Dict("<< /Type /Catalog /Pages 2 0 R >>".to_string()),
+        PdfPart::Dict(format!(
+            "<< /Type /Pages /Kids {kids} /Count {page_count} >>"
+        )),
+        PdfPart::Dict(
+            "<< /Type /Font /Subtype /Type0 /BaseFont /NotoSans-Identity-H /Encoding /Identity-H /DescendantFonts [4 0 R] /ToUnicode 7 0 R >>"
+                .to_string(),
+        ),
+        PdfPart::Dict(format!(
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /NotoSans /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 5 0 R /CIDToGIDMap /Identity /DW 500 /W {widths} >>"
+        )),
+        PdfPart::Dict(format!(
+            "<< /Type /FontDescriptor /FontName /NotoSans /Flags 32 /FontBBox [{} {} {} {}] /ItalicAngle 0 /Ascent {} /Descent {} /CapHeight {} /StemV 80 /FontFile2 6 0 R >>",
+            bbox[0], bbox[1], bbox[2], bbox[3], font.ascent(), font.descent(), font.ascent()
+        )),
+        PdfPart::Stream {
+            extra: format!(" /Length1 {}", font_bytes.len()),
+            bytes: font_bytes.to_vec(),
+        },
+        PdfPart::Stream {
+            extra: String::new(),
+            bytes: to_unicode_cmap(&used).into_bytes(),
+        },
+    ];
+    for (index, stream) in streams.iter().enumerate() {
+        let content_id = first_page_id + index * 2 + 1;
+        parts.push(PdfPart::Dict(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {content_id} 0 R /Resources << /Font << /F1 3 0 R >> >> >>"
+        )));
+        parts.push(PdfPart::Stream {
+            extra: String::new(),
+            bytes: stream.as_bytes().to_vec(),
+        });
+    }
+    write_pdf(&parts)
+}
+
+fn pdf_glyph_show(
+    font: &crate::pdf_font::EmbeddedFont,
+    line: &str,
+    used: &mut BTreeMap<u16, u32>,
+) -> String {
+    let mut hex = String::from("<");
+    for character in line.chars() {
+        let mut codepoint = character as u32;
+        let mut glyph = font.glyph_id(codepoint);
+        if glyph == 0 {
+            codepoint = '?' as u32;
+            glyph = font.glyph_id(codepoint);
+        }
+        if glyph == 0 {
+            continue;
+        }
+        used.entry(glyph).or_insert(codepoint);
+        hex.push_str(&format!("{glyph:04X}"));
+    }
+    hex.push_str("> Tj\n");
+    hex
+}
+
+fn to_unicode_cmap(used: &BTreeMap<u16, u32>) -> String {
+    let mut cmap = String::from(
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n",
+    );
+    let pairs: Vec<(u16, u32)> = used.iter().map(|(glyph, code)| (*glyph, *code)).collect();
+    for chunk in pairs.chunks(100) {
+        cmap.push_str(&format!("{} beginbfchar\n", chunk.len()));
+        for (glyph, codepoint) in chunk {
+            cmap.push_str(&format!("<{glyph:04X}> <{}>\n", utf16_hex(*codepoint)));
+        }
+        cmap.push_str("endbfchar\n");
+    }
+    cmap.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+    cmap
+}
+
+fn utf16_hex(codepoint: u32) -> String {
+    if codepoint <= 0xFFFF {
+        return format!("{codepoint:04X}");
+    }
+    let value = codepoint - 0x10000;
+    let high = 0xD800 + ((value >> 10) & 0x3FF);
+    let low = 0xDC00 + (value & 0x3FF);
+    format!("{high:04X}{low:04X}")
+}
+
+fn write_pdf(parts: &[PdfPart]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+    let mut offsets = Vec::with_capacity(parts.len());
+    for (index, part) in parts.iter().enumerate() {
+        offsets.push(buf.len());
+        buf.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+        match part {
+            PdfPart::Dict(text) => {
+                buf.extend_from_slice(text.as_bytes());
+                buf.extend_from_slice(b"\n");
+            }
+            PdfPart::Stream { extra, bytes } => {
+                let header = format!("<< /Length {}{extra} >>\nstream\n", bytes.len());
+                buf.extend_from_slice(header.as_bytes());
+                buf.extend_from_slice(bytes);
+                buf.extend_from_slice(b"\nendstream\n");
+            }
+        }
+        buf.extend_from_slice(b"endobj\n");
+    }
+    let xref_at = buf.len();
+    let size = parts.len() + 1;
+    let mut xref = format!("xref\n0 {size}\n0000000000 65535 f \n");
+    for offset in offsets {
+        xref.push_str(&format!("{offset:010} 00000 n \n"));
+    }
+    xref.push_str(&format!(
+        "trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n"
+    ));
+    buf.extend_from_slice(xref.as_bytes());
+    buf
 }
 
 #[cfg(test)]
@@ -547,6 +1115,7 @@ mod tests {
             notes: String::new(),
             logo_data_url: None,
             include_thumbnails: false,
+            format: ReportFormat::Html,
         }
     }
 
@@ -695,5 +1264,145 @@ mod tests {
             1,
             "same destination+path across two logs should only produce one clip"
         );
+    }
+
+    #[test]
+    fn format_defaults_to_html_when_the_field_is_absent() {
+        let raw = r#"{"jobIds":["job-1"],"title":"","notes":"","logoDataUrl":null,"includeThumbnails":false}"#;
+        let request: ReportRequest = serde_json::from_str(raw).unwrap();
+        assert_eq!(request.format, ReportFormat::Html);
+    }
+
+    #[test]
+    fn csv_starts_with_a_bom_and_lists_the_verified_file() {
+        let csv = generate_report_csv(&[sample_entry("job-1", "G:\\", "D:\\Offload")]);
+        assert!(csv.starts_with('\u{feff}'));
+        assert!(csv.contains("relative_path"));
+        assert!(csv.contains("C0001.MP4"));
+        assert!(csv.contains("Verified"));
+        assert!(csv.contains("xxhash64"));
+    }
+
+    #[test]
+    fn csv_quotes_a_comma_or_quote_in_a_failure_message() {
+        let mut entry = sample_entry("job-1", "G:\\", "D:\\Offload");
+        entry.failed_files.push(FailedFile {
+            path: "C0002.MP4".to_string(),
+            message: "disk full, say \"retry\"".to_string(),
+        });
+        let csv = generate_report_csv(&[entry]);
+        assert!(csv.contains("\"disk full, say \"\"retry\"\"\""));
+    }
+
+    #[test]
+    fn json_matches_the_researched_transfer_log_shape() {
+        let mut request = default_request();
+        request.notes = "Backup to SSD".to_string();
+        let json = generate_report_json(&[sample_entry("job-1", "G:\\", "D:\\Offload")], &request);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["project"]["title"], "Transfer Report");
+        assert_eq!(value["project"]["notes"], "Backup to SSD");
+        assert_eq!(value["project"]["operator"], "");
+        assert_eq!(value["sources"][0]["name"], "job-1-Cam");
+        assert_eq!(value["sources"][0]["path"], "G:\\");
+        assert_eq!(value["sources"][0]["total_files"], 2);
+        assert_eq!(value["destinations"][0]["path"], "D:\\Offload");
+        assert_eq!(value["files"][0]["relative_path"], "C0001.MP4");
+        assert_eq!(value["files"][0]["status"], "Verified");
+        assert_eq!(value["files"][0]["hashes"]["xxhash64"], "abc");
+        assert_eq!(value["files"][0]["bytes"], 0);
+        assert!(value["files"][0]["modified_date"].is_null());
+        assert_eq!(value["summary"]["status"], "CompletedWithoutErrors");
+        assert!(value["summary"]["elapsed_seconds"].as_f64().unwrap() > 0.0);
+    }
+
+    #[test]
+    fn pdf_is_a_document_and_keeps_vietnamese_text() {
+        let mut request = default_request();
+        request.title = "Ngày đơ 1".to_string();
+        let pdf = generate_report_pdf(&[sample_entry("job-1", "G:\\", "D:\\Offload")], &request);
+        assert!(pdf.starts_with(b"%PDF-1.4"));
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("/FontFile2"));
+        assert!(text.contains("/BaseFont /NotoSans"));
+        assert!(!text.contains("/BaseFont /Helvetica"));
+        assert!(!text.contains("(Ng?y"));
+        assert!(text.contains("%%EOF"));
+        assert!(pdf_unicode_text(&pdf).contains("Ngày đơ 1"));
+    }
+
+    fn pdf_unicode_text(pdf: &[u8]) -> String {
+        let cmap_at = find_bytes(pdf, b"/CMapName /Adobe-Identity-UCS").expect("ToUnicode");
+        let cmap_end = find_bytes(&pdf[cmap_at..], b"endcmap").expect("endcmap") + cmap_at;
+        let cmap = String::from_utf8_lossy(&pdf[cmap_at..cmap_end]);
+        let mut glyphs = BTreeMap::new();
+        for line in cmap.lines() {
+            let line = line.trim();
+            let Some(rest) = line.strip_prefix('<') else {
+                continue;
+            };
+            let Some((glyph_hex, remainder)) = rest.split_once("> <") else {
+                continue;
+            };
+            let Some(unicode_hex) = remainder.strip_suffix('>') else {
+                continue;
+            };
+            let Ok(glyph) = u16::from_str_radix(glyph_hex, 16) else {
+                continue;
+            };
+            glyphs.insert(glyph, decode_utf16_hex(unicode_hex));
+        }
+        let mut decoded = String::new();
+        let mut cursor = 0;
+        while let Some(relative) = find_bytes(&pdf[cursor..], b"14 TL\n") {
+            let start = cursor + relative + b"14 TL\n".len();
+            let Some(end_relative) = find_bytes(&pdf[start..], b"ET\n") else {
+                break;
+            };
+            let content = String::from_utf8_lossy(&pdf[start..start + end_relative]);
+            let mut rest = content.as_ref();
+            while let Some(open) = rest.find('<') {
+                rest = &rest[open + 1..];
+                let Some(close) = rest.find('>') else { break };
+                let hex = &rest[..close];
+                rest = &rest[close + 1..];
+                if !rest.trim_start().starts_with("Tj") || hex.len() % 4 != 0 {
+                    continue;
+                }
+                for chunk in hex.as_bytes().chunks(4) {
+                    let Ok(chunk) = std::str::from_utf8(chunk) else {
+                        continue;
+                    };
+                    let Ok(glyph) = u16::from_str_radix(chunk, 16) else {
+                        continue;
+                    };
+                    if let Some(text) = glyphs.get(&glyph) {
+                        decoded.push_str(text);
+                    }
+                }
+            }
+            cursor = start + end_relative;
+        }
+        decoded
+    }
+
+    fn decode_utf16_hex(hex: &str) -> String {
+        let mut units = Vec::new();
+        let bytes = hex.as_bytes();
+        let mut index = 0;
+        while index + 4 <= bytes.len() {
+            let Ok(unit) = u16::from_str_radix(&hex[index..index + 4], 16) else {
+                break;
+            };
+            units.push(unit);
+            index += 4;
+        }
+        String::from_utf16(&units).unwrap_or_default()
+    }
+
+    fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack
+            .windows(needle.len())
+            .position(|window| window == needle)
     }
 }

@@ -19,6 +19,7 @@ export {
   ArrowRightLeft,
   ShieldCheck,
   ExternalLink,
+  CircleOff,
   ArrowUpFromLine,
   Inbox,
   TriangleAlert,

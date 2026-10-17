@@ -82,58 +82,98 @@ struct ExplorerVerb {
     single_selection: bool,
 }
 
+struct ExplorerMenu {
+    key: &'static str,
+    subcommands: &'static str,
+}
+
+/// One visible "OffloadKit" parent per target. `ExtendedSubCommandsKey` points at
+/// a per-user Classes key, so the cascade does not need a COM handler or HKLM.
+const EXPLORER_MENUS: [ExplorerMenu; 3] = [
+    ExplorerMenu {
+        key: r"Software\Classes\*\shell\OffloadKit",
+        subcommands: "OffloadKit.FileMenu",
+    },
+    ExplorerMenu {
+        key: r"Software\Classes\Directory\shell\OffloadKit",
+        subcommands: "OffloadKit.DirectoryMenu",
+    },
+    ExplorerMenu {
+        key: r"Software\Classes\Directory\Background\shell\OffloadKit",
+        subcommands: "OffloadKit.BackgroundMenu",
+    },
+];
+
+const EXPLORER_MENU_ROOTS: [&str; 3] = [
+    r"Software\Classes\OffloadKit.FileMenu",
+    r"Software\Classes\OffloadKit.DirectoryMenu",
+    r"Software\Classes\OffloadKit.BackgroundMenu",
+];
+
+const LEGACY_EXPLORER_KEYS: [&str; 9] = [
+    r"Software\Classes\*\shell\OffloadKit.SetSource",
+    r"Software\Classes\*\shell\OffloadKit.Copy",
+    r"Software\Classes\Directory\shell\OffloadKit.SetSource",
+    r"Software\Classes\Directory\shell\OffloadKit.SetDestination",
+    r"Software\Classes\Directory\shell\OffloadKit.Copy",
+    r"Software\Classes\Directory\shell\OffloadKit.Paste",
+    r"Software\Classes\Directory\Background\shell\OffloadKit.SetSource",
+    r"Software\Classes\Directory\Background\shell\OffloadKit.SetDestination",
+    r"Software\Classes\Directory\Background\shell\OffloadKit.Paste",
+];
+
 const EXPLORER_VERBS: [ExplorerVerb; 9] = [
     ExplorerVerb {
-        key: r"Software\Classes\*\shell\OffloadKit.SetSource",
-        label: "Đặt làm Source trong OffloadKit",
+        key: r"Software\Classes\OffloadKit.FileMenu\shell\SetSource",
+        label: "Đặt làm Source",
         action: ExplorerAction::SetSource,
         single_selection: false,
     },
     ExplorerVerb {
-        key: r"Software\Classes\*\shell\OffloadKit.Copy",
-        label: "Copy bằng OffloadKit",
+        key: r"Software\Classes\OffloadKit.FileMenu\shell\Copy",
+        label: "Copy",
         action: ExplorerAction::Copy,
         single_selection: false,
     },
     ExplorerVerb {
-        key: r"Software\Classes\Directory\shell\OffloadKit.SetSource",
-        label: "Đặt làm Source trong OffloadKit",
+        key: r"Software\Classes\OffloadKit.DirectoryMenu\shell\SetSource",
+        label: "Đặt làm Source",
         action: ExplorerAction::SetSource,
         single_selection: false,
     },
     ExplorerVerb {
-        key: r"Software\Classes\Directory\shell\OffloadKit.SetDestination",
-        label: "Đặt làm Destination trong OffloadKit",
+        key: r"Software\Classes\OffloadKit.DirectoryMenu\shell\SetDestination",
+        label: "Đặt làm Destination",
         action: ExplorerAction::SetDestination,
         single_selection: true,
     },
     ExplorerVerb {
-        key: r"Software\Classes\Directory\shell\OffloadKit.Copy",
-        label: "Copy bằng OffloadKit",
+        key: r"Software\Classes\OffloadKit.DirectoryMenu\shell\Copy",
+        label: "Copy",
         action: ExplorerAction::Copy,
         single_selection: false,
     },
     ExplorerVerb {
-        key: r"Software\Classes\Directory\shell\OffloadKit.Paste",
-        label: "Paste và bắt đầu transfer bằng OffloadKit",
+        key: r"Software\Classes\OffloadKit.DirectoryMenu\shell\Paste",
+        label: "Paste và bắt đầu transfer",
         action: ExplorerAction::Paste,
         single_selection: true,
     },
     ExplorerVerb {
-        key: r"Software\Classes\Directory\Background\shell\OffloadKit.SetSource",
-        label: "Đặt thư mục hiện tại làm Source trong OffloadKit",
+        key: r"Software\Classes\OffloadKit.BackgroundMenu\shell\SetSource",
+        label: "Đặt thư mục hiện tại làm Source",
         action: ExplorerAction::SetSource,
         single_selection: false,
     },
     ExplorerVerb {
-        key: r"Software\Classes\Directory\Background\shell\OffloadKit.SetDestination",
-        label: "Đặt thư mục hiện tại làm Destination trong OffloadKit",
+        key: r"Software\Classes\OffloadKit.BackgroundMenu\shell\SetDestination",
+        label: "Đặt thư mục hiện tại làm Destination",
         action: ExplorerAction::SetDestination,
         single_selection: true,
     },
     ExplorerVerb {
-        key: r"Software\Classes\Directory\Background\shell\OffloadKit.Paste",
-        label: "Paste và bắt đầu transfer bằng OffloadKit",
+        key: r"Software\Classes\OffloadKit.BackgroundMenu\shell\Paste",
+        label: "Paste và bắt đầu transfer",
         action: ExplorerAction::Paste,
         single_selection: true,
     },
@@ -141,6 +181,10 @@ const EXPLORER_VERBS: [ExplorerVerb; 9] = [
 
 fn explorer_verbs() -> &'static [ExplorerVerb] {
     &EXPLORER_VERBS
+}
+
+fn explorer_menus() -> &'static [ExplorerMenu] {
+    &EXPLORER_MENUS
 }
 
 #[derive(Clone)]
@@ -305,45 +349,46 @@ fn install_with_registry<R: RegistryAccess>(
     })?;
     let mut created_keys = Vec::new();
 
+    for menu in explorer_menus() {
+        let key = scope.qualify(menu.key);
+        create_tracked(registry, &mut created_keys, &key, menu.key)?;
+        for (name, value) in [
+            (None, "OffloadKit"),
+            (Some("MUIVerb"), "OffloadKit"),
+            (Some("Icon"), icon),
+            (Some("Position"), "Bottom"),
+            (Some("ExtendedSubCommandsKey"), menu.subcommands),
+        ] {
+            write_tracked(registry, &created_keys, &key, name, value, menu.key)?;
+        }
+    }
+
     for verb in explorer_verbs() {
         let key = scope.qualify(verb.key);
-        let existed = registry.key_exists(&key).map_err(|error| {
-            ExplorerIntegrationError::new(
-                "registryInstallFailed",
-                format!("Cannot inspect {}: {error}", verb.key),
-            )
-        })?;
-        if let Err(error) = registry.create_key(&key) {
-            return Err(rollback_install(registry, &created_keys, verb.key, error));
-        }
-        if !existed {
-            created_keys.push(key.clone());
-        }
-
+        create_tracked(registry, &mut created_keys, &key, verb.key)?;
         let command = build_registry_command(executable, &verb.action)?;
-        let writes = [
-            registry.set_string(&key, None, verb.label),
-            registry.set_string(&key, Some("Icon"), icon),
-            registry.set_string(&key, Some("Position"), "Bottom"),
-        ];
-        for write in writes {
-            if let Err(error) = write {
-                return Err(rollback_install(registry, &created_keys, verb.key, error));
-            }
-        }
+        write_tracked(registry, &created_keys, &key, None, verb.label, verb.key)?;
+        write_tracked(registry, &created_keys, &key, Some("Icon"), icon, verb.key)?;
         if verb.single_selection {
-            if let Err(error) = registry.set_string(&key, Some("MultiSelectModel"), "Single") {
-                return Err(rollback_install(registry, &created_keys, verb.key, error));
-            }
+            write_tracked(
+                registry,
+                &created_keys,
+                &key,
+                Some("MultiSelectModel"),
+                "Single",
+                verb.key,
+            )?;
         }
-
         let command_key = format!("{key}\\command");
-        if let Err(error) = registry.create_key(&command_key) {
-            return Err(rollback_install(registry, &created_keys, verb.key, error));
-        }
-        if let Err(error) = registry.set_string(&command_key, None, &command) {
-            return Err(rollback_install(registry, &created_keys, verb.key, error));
-        }
+        create_tracked(registry, &mut created_keys, &command_key, verb.key)?;
+        write_tracked(
+            registry,
+            &created_keys,
+            &command_key,
+            None,
+            &command,
+            verb.key,
+        )?;
     }
 
     let status = integration_status_with_registry(registry, scope, executable)?;
@@ -355,7 +400,62 @@ fn install_with_registry<R: RegistryAccess>(
             RegistryAccessError::Other(status.problems.join("; ")),
         ));
     }
+    remove_registry_keys(
+        registry,
+        scope,
+        &LEGACY_EXPLORER_KEYS,
+        "registryInstallFailed",
+    )?;
     Ok(status)
+}
+
+fn create_tracked<R: RegistryAccess>(
+    registry: &R,
+    created_keys: &mut Vec<String>,
+    key: &str,
+    failed_key: &str,
+) -> Result<(), ExplorerIntegrationError> {
+    let existed = registry.key_exists(key).map_err(|error| {
+        ExplorerIntegrationError::new(
+            "registryInstallFailed",
+            format!("Cannot inspect {failed_key}: {error}"),
+        )
+    })?;
+    if let Err(error) = registry.create_key(key) {
+        return Err(rollback_install(registry, created_keys, failed_key, error));
+    }
+    if !existed {
+        created_keys.push(key.to_owned());
+    }
+    Ok(())
+}
+
+fn write_tracked<R: RegistryAccess>(
+    registry: &R,
+    created_keys: &[String],
+    key: &str,
+    name: Option<&str>,
+    value: &str,
+    failed_key: &str,
+) -> Result<(), ExplorerIntegrationError> {
+    if let Err(error) = registry.set_string(key, name, value) {
+        return Err(rollback_install(registry, created_keys, failed_key, error));
+    }
+    Ok(())
+}
+
+fn remove_registry_keys<R: RegistryAccess>(
+    registry: &R,
+    scope: &RegistryScope,
+    keys: &[&str],
+    code: &str,
+) -> Result<(), ExplorerIntegrationError> {
+    for key in keys {
+        registry.delete_tree(&scope.qualify(key)).map_err(|error| {
+            ExplorerIntegrationError::new(code, format!("Cannot remove {key}: {error}"))
+        })?;
+    }
+    Ok(())
 }
 
 fn rollback_install<R: RegistryAccess>(
@@ -386,15 +486,11 @@ fn uninstall_with_registry<R: RegistryAccess>(
     scope: &RegistryScope,
     executable: &Path,
 ) -> Result<ExplorerIntegrationStatus, ExplorerIntegrationError> {
-    for verb in explorer_verbs() {
-        let key = scope.qualify(verb.key);
-        registry.delete_tree(&key).map_err(|error| {
-            ExplorerIntegrationError::new(
-                "registryUninstallFailed",
-                format!("Cannot remove {}: {error}", verb.key),
-            )
-        })?;
-    }
+    let mut keys: Vec<&str> = explorer_verbs().iter().map(|verb| verb.key).collect();
+    keys.extend(explorer_menus().iter().map(|menu| menu.key));
+    keys.extend(EXPLORER_MENU_ROOTS);
+    keys.extend(LEGACY_EXPLORER_KEYS);
+    remove_registry_keys(registry, scope, &keys, "registryUninstallFailed")?;
     integration_status_with_registry(registry, scope, executable)
 }
 
@@ -1830,16 +1926,14 @@ impl Drop for TestRegistryNamespace {
 mod tests {
     use super::{
         build_file_drop_payload, build_registry_command, explorer_action_requires_focus,
-        explorer_verbs, install_with_registry, parse_explorer_activation, parse_explorer_request,
-        prepare_request_with_clipboard, validate_paste_destination_with_probe, ExplorerAction,
-        ExplorerActivation, ExplorerCopyAggregationState, ExplorerEvent, ExplorerPendingState,
-        MemoryFileDropClipboard, MemoryRegistry, RegistryAccess, RegistryScope,
+        explorer_menus, explorer_verbs, install_with_registry, parse_explorer_activation,
+        parse_explorer_request, prepare_request_with_clipboard, uninstall_with_registry,
+        validate_paste_destination_with_probe, ExplorerAction, ExplorerActivation,
+        ExplorerCopyAggregationState, ExplorerEvent, ExplorerPendingState, MemoryFileDropClipboard,
+        MemoryRegistry, RegistryAccess, RegistryScope,
     };
     #[cfg(windows)]
-    use super::{
-        integration_status_with_registry, uninstall_with_registry, NativeFileDropClipboard,
-        TestRegistryNamespace,
-    };
+    use super::{integration_status_with_registry, NativeFileDropClipboard, TestRegistryNamespace};
     use std::ffi::OsString;
     use std::fs;
     use std::path::Path;
@@ -2318,10 +2412,48 @@ mod tests {
         let keys: Vec<&str> = explorer_verbs().iter().map(|verb| verb.key).collect();
 
         assert_eq!(keys.len(), 9);
-        assert!(keys.contains(&r"Software\Classes\*\shell\OffloadKit.Copy"));
-        assert!(keys.contains(&r"Software\Classes\Directory\shell\OffloadKit.Copy"));
-        assert!(keys.contains(&r"Software\Classes\Directory\shell\OffloadKit.Paste"));
-        assert!(keys.contains(&r"Software\Classes\Directory\Background\shell\OffloadKit.Paste"));
+        assert!(keys.contains(&r"Software\Classes\OffloadKit.FileMenu\shell\Copy"));
+        assert!(keys.contains(&r"Software\Classes\OffloadKit.DirectoryMenu\shell\Copy"));
+        assert!(keys.contains(&r"Software\Classes\OffloadKit.DirectoryMenu\shell\Paste"));
+        assert!(keys.contains(&r"Software\Classes\OffloadKit.BackgroundMenu\shell\Paste"));
+        let menus: Vec<&str> = explorer_menus().iter().map(|menu| menu.key).collect();
+        assert!(menus.contains(&r"Software\Classes\*\shell\OffloadKit"));
+        assert!(menus.contains(&r"Software\Classes\Directory\shell\OffloadKit"));
+        assert!(menus.contains(&r"Software\Classes\Directory\Background\shell\OffloadKit"));
+    }
+
+    #[test]
+    fn registry_install_groups_commands_under_one_menu_and_removes_legacy_verbs() {
+        let registry = MemoryRegistry::default();
+        let scope = RegistryScope::new(r"Software\OffloadKit\Phase13AFake");
+        let executable = Path::new(r"C:\OffloadKit\OffloadKit.exe");
+        let legacy = scope.qualify(r"Software\Classes\*\shell\OffloadKit.Copy");
+        registry
+            .set_string(&legacy, None, "old flat command")
+            .unwrap();
+
+        let status = install_with_registry(&registry, &scope, executable).unwrap();
+
+        assert!(status.healthy);
+        assert_eq!(status.matching_commands, 9);
+        assert!(registry.get_string(&legacy, None).is_err());
+        let parent = scope.qualify(r"Software\Classes\*\shell\OffloadKit");
+        assert_eq!(registry.get_string(&parent, None).unwrap(), "OffloadKit");
+        assert_eq!(
+            registry
+                .get_string(&parent, Some("ExtendedSubCommandsKey"))
+                .unwrap(),
+            "OffloadKit.FileMenu"
+        );
+        let command = scope.qualify(r"Software\Classes\OffloadKit.FileMenu\shell\Copy\command");
+        assert_eq!(
+            registry.get_string(&command, None).unwrap(),
+            build_registry_command(executable, &ExplorerAction::Copy).unwrap()
+        );
+
+        uninstall_with_registry(&registry, &scope, executable).unwrap();
+        assert!(registry.get_string(&parent, None).is_err());
+        assert!(registry.get_string(&command, None).is_err());
     }
 
     #[cfg(windows)]
@@ -2451,7 +2583,7 @@ mod tests {
         install_with_registry(&namespace.registry, &namespace.scope, executable).unwrap();
         let missing = namespace
             .scope
-            .qualify(r"Software\Classes\Directory\shell\OffloadKit.SetDestination\command");
+            .qualify(r"Software\Classes\OffloadKit.DirectoryMenu\shell\SetDestination\command");
         namespace.registry.delete_tree(&missing).unwrap();
 
         let status =
@@ -2474,6 +2606,9 @@ mod tests {
         assert!(error.message.contains("rolled back"));
         for verb in explorer_verbs() {
             assert!(!registry.key_exists(&scope.qualify(verb.key)).unwrap());
+        }
+        for menu in explorer_menus() {
+            assert!(!registry.key_exists(&scope.qualify(menu.key)).unwrap());
         }
     }
 

@@ -37,7 +37,10 @@ pub const COMPLETE_EVENT: &str = "copy-complete";
 pub const CANCELLED_EVENT: &str = "copy-cancelled";
 pub const BROKEN_MEDIA_EVENT: &str = "copy-broken-media";
 
-const CHUNK_SIZE: usize = 1024 * 1024; // 1 MiB
+/// OffShoot's transfer lanes use a 4–16 MB chunk. 8 MB is the research
+/// default: large enough for sequential card reads, small enough to keep
+/// one buffer per in-flight fan-out.
+const CHUNK_SIZE: usize = 8 * 1024 * 1024;
 const PROGRESS_THROTTLE: std::time::Duration = std::time::Duration::from_millis(200);
 /// A file gets this many attempts total (1 initial + retries) before it's
 /// reported as failed -- a transient read/write error (e.g. a flaky card
@@ -370,6 +373,17 @@ impl JobRegistry {
         self.job_queue.set_mode(mode);
     }
 
+    pub fn queue_mode(&self) -> crate::queue::QueueMode {
+        self.job_queue.mode()
+    }
+
+    /// Marks a fan-out sibling as active without waiting for its own queue
+    /// slot. The leader already passed `wait_for_turn`; the siblings share
+    /// that one read.
+    pub fn admit_alongside(&self, job_id: &str, group_id: &str) {
+        self.job_queue.force_admit(job_id, group_id);
+    }
+
     /// Blocks until `job_id` (part of `group_id`) is allowed to start
     /// copying, or returns `false` early if cancelled while still waiting.
     pub fn wait_for_turn(&self, job_id: &str, group_id: &str, cancel_flag: &AtomicBool) -> bool {
@@ -391,11 +405,11 @@ impl JobRegistry {
     }
 }
 
-struct FileEntry {
-    absolute: PathBuf,
-    relative: PathBuf,
-    size: u64,
-    modified: SystemTime,
+pub(crate) struct FileEntry {
+    pub(crate) absolute: PathBuf,
+    pub(crate) relative: PathBuf,
+    pub(crate) size: u64,
+    pub(crate) modified: SystemTime,
 }
 
 /// Emits throttled progress notifications so the UI isn't flooded on fast local copies.
@@ -453,7 +467,7 @@ impl<'a> ProgressTracker<'a> {
     }
 }
 
-fn scan_source(source: &Path) -> std::io::Result<Vec<FileEntry>> {
+pub(crate) fn scan_source(source: &Path) -> std::io::Result<Vec<FileEntry>> {
     crate::path_safety::revalidate_source(source, source)?;
     if !source.exists() {
         return Err(std::io::Error::new(
@@ -498,7 +512,9 @@ fn scan_source(source: &Path) -> std::io::Result<Vec<FileEntry>> {
     Ok(entries)
 }
 
-fn scan_source_selection(selection: &SourceSelection) -> std::io::Result<Vec<FileEntry>> {
+pub(crate) fn scan_source_selection(
+    selection: &SourceSelection,
+) -> std::io::Result<Vec<FileEntry>> {
     let mut entries = Vec::new();
     for selected in selection.selected_paths() {
         crate::path_safety::revalidate_source(selection.common_root(), selected)?;
@@ -640,7 +656,7 @@ enum CopyFileOutcome {
 /// crashed attempt is silently overwritten by `fs::File::create` the next
 /// time the same destination path is attempted, so no separate cleanup pass
 /// is needed at job start.
-fn staging_path_for(dest_path: &Path, job_id: &str) -> PathBuf {
+pub(crate) fn staging_path_for(dest_path: &Path, job_id: &str) -> PathBuf {
     let mut name = dest_path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{job_id}.ofkit-partial"));
     dest_path.with_file_name(name)
@@ -662,7 +678,7 @@ struct CopyFileOptions<'a> {
     source_modified: SystemTime,
 }
 
-fn remove_staging_file(destination_root: &Path, staging_path: &Path) {
+pub(crate) fn remove_staging_file(destination_root: &Path, staging_path: &Path) {
     if crate::path_safety::revalidate_destination(destination_root, staging_path).is_ok() {
         let _ = fs::remove_file(staging_path);
     }
@@ -734,6 +750,110 @@ fn copy_file_chunked(
     Ok(CopyFileOutcome::Completed {
         source_hash: hasher.map(|h| h.finalize_hex()),
         legacy_hash: legacy_hasher.map(|h| h.finalize_hex()),
+    })
+}
+
+pub(crate) struct SharedRead {
+    pub bytes: u64,
+    pub source_hash: Option<String>,
+    pub legacy_hash: Option<String>,
+    pub cancelled: bool,
+}
+
+/// Reads `reader` once and writes every chunk to every writer. `reads` of the
+/// source do not multiply by the writer count — that is the single-read
+/// multi-write lane. `on_chunk` sees each chunk once, after it has been
+/// written, so a hasher can cover the bytes that actually went out.
+pub(crate) fn copy_chunks_to_writers(
+    reader: &mut dyn Read,
+    writers: &mut [&mut dyn Write],
+    buffer: &mut [u8],
+    mut cancelled: impl FnMut() -> bool,
+    mut on_chunk: impl FnMut(&[u8]),
+) -> std::io::Result<(u64, bool)> {
+    let mut bytes = 0u64;
+    loop {
+        if cancelled() {
+            return Ok((bytes, true));
+        }
+        let n = reader.read(buffer)?;
+        if n == 0 {
+            return Ok((bytes, false));
+        }
+        let chunk = &buffer[..n];
+        for writer in writers.iter_mut() {
+            writer.write_all(chunk)?;
+        }
+        on_chunk(chunk);
+        bytes += n as u64;
+    }
+}
+
+/// Opens one source file and one staging file per lane, then streams the
+/// source once into every lane. Each lane is flushed and given the source
+/// mtime. A mid-copy cancel leaves the staging files in place for the caller
+/// to delete.
+pub(crate) fn read_once_write_many(
+    source_root: &Path,
+    source_file: &Path,
+    lanes: &[(&Path, &Path)],
+    buffer: &mut [u8],
+    mut cancelled: impl FnMut() -> bool,
+    checksum_algorithm: ChecksumAlgorithm,
+    compute_hash: bool,
+    legacy_checksum_algorithm: Option<ChecksumAlgorithm>,
+    source_modified: SystemTime,
+) -> std::io::Result<SharedRead> {
+    if lanes.is_empty() {
+        return Ok(SharedRead {
+            bytes: 0,
+            source_hash: None,
+            legacy_hash: None,
+            cancelled: false,
+        });
+    }
+    crate::path_safety::revalidate_source(source_root, source_file)?;
+    let mut src_file = fs::File::open(source_file)?;
+    let mut staging_files = Vec::with_capacity(lanes.len());
+    for (destination_root, staging) in lanes {
+        crate::path_safety::revalidate_destination(destination_root, staging)?;
+        staging_files.push(fs::File::create(staging)?);
+    }
+    let mut hasher = compute_hash.then(|| StreamingHasher::new(checksum_algorithm));
+    let mut legacy_hasher = compute_hash
+        .then_some(legacy_checksum_algorithm)
+        .flatten()
+        .map(StreamingHasher::new);
+    let mut writers: Vec<&mut dyn Write> = staging_files
+        .iter_mut()
+        .map(|f| f as &mut dyn Write)
+        .collect();
+    let (bytes, cancelled) = copy_chunks_to_writers(
+        &mut src_file,
+        &mut writers,
+        buffer,
+        &mut cancelled,
+        |chunk| {
+            if let Some(h) = hasher.as_mut() {
+                h.update(chunk);
+            }
+            if let Some(h) = legacy_hasher.as_mut() {
+                h.update(chunk);
+            }
+        },
+    )?;
+    drop(writers);
+    if !cancelled {
+        for file in &staging_files {
+            let _ = file.set_modified(source_modified);
+            file.sync_all()?;
+        }
+    }
+    Ok(SharedRead {
+        bytes,
+        source_hash: hasher.map(|h| h.finalize_hex()),
+        legacy_hash: legacy_hasher.map(|h| h.finalize_hex()),
+        cancelled,
     })
 }
 
@@ -999,6 +1119,7 @@ fn run_copy_core_inner(
             .extension()
             .map(|e| e.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let (reel, camera) = organize::infer_reel_and_camera(&entry.relative, source_name);
         let ctx = TokenContext {
             source_name: source_name.to_string(),
             job_started,
@@ -1009,6 +1130,8 @@ fn run_copy_core_inner(
             file_modified: entry.modified,
             content_oldest,
             elements: organize.elements.clone(),
+            reel,
+            camera,
         };
         let organized_relative = organize::build_destination_path(&entry.relative, &ctx, organize);
 
@@ -1499,7 +1622,7 @@ fn run_copy_core_inner(
 /// pure presence check (no re-read/re-hash), so it also catches a file
 /// vanishing between being written and the job finishing (another process,
 /// a flaky removable disk) that per-file verification during copy can't see.
-fn find_missing_files(
+pub(crate) fn find_missing_files(
     destination: &Path,
     mhl_entries: &[MhlFileEntry],
     skipped_files: &[SkippedFile],
@@ -1513,10 +1636,10 @@ fn find_missing_files(
         .collect()
 }
 
-struct TauriProgressSink<'a, R: Runtime> {
-    app_handle: &'a AppHandle<R>,
-    job_id: String,
-    cancel_flag: Arc<AtomicBool>,
+pub(crate) struct TauriProgressSink<'a, R: Runtime> {
+    pub(crate) app_handle: &'a AppHandle<R>,
+    pub(crate) job_id: String,
+    pub(crate) cancel_flag: Arc<AtomicBool>,
 }
 
 impl<'a, R: Runtime> ProgressSink for TauriProgressSink<'a, R> {
@@ -1624,22 +1747,44 @@ pub fn run_copy_job<R: Runtime>(app_handle: AppHandle<R>, request: CopyJobReques
         ),
     };
     let finished_at = SystemTime::now();
+    finish_job(
+        &app_handle,
+        &job_id,
+        &source,
+        &destination,
+        &options,
+        started_at,
+        finished_at,
+        &outcome,
+    );
+    outcome
+}
 
-    // Persist the MHL and transfer log before announcing completion. Consumers
-    // such as Auto Eject may act immediately on COMPLETE_EVENT, so emitting it
-    // earlier could unmount the source/destination while the audit trail was
-    // still being written.
-    let mhl_path = mhl::write_mhl(&destination, &outcome.mhl_entries, started_at, finished_at)
+/// Writes the MHL and transfer log, then emits the terminal event. Shared by
+/// the single-destination job and the parallel fan-out so both leave the same
+/// audit trail. The complete/cancelled event is emitted only after the files
+/// are written, so Auto Eject cannot unmount a volume mid-write.
+pub(crate) fn finish_job<R: Runtime>(
+    app_handle: &AppHandle<R>,
+    job_id: &str,
+    source: &Path,
+    destination: &Path,
+    options: &TransferOptions,
+    started_at: SystemTime,
+    finished_at: SystemTime,
+    outcome: &CopyOutcome,
+) {
+    let mhl_path = mhl::write_mhl(destination, &outcome.mhl_entries, started_at, finished_at)
         .ok()
         .flatten()
         .map(|p| p.display().to_string());
 
     if options.create_per_file_mhl {
-        mhl::write_per_file_mhls(&destination, &outcome.mhl_entries, started_at, finished_at);
+        mhl::write_per_file_mhls(destination, &outcome.mhl_entries, started_at, finished_at);
     }
 
     let log_entry = TransferLogEntry {
-        job_id: job_id.clone(),
+        job_id: job_id.to_string(),
         source_name: options.source_name.clone(),
         source: source.display().to_string(),
         destination: destination.display().to_string(),
@@ -1660,26 +1805,23 @@ pub fn run_copy_job<R: Runtime>(app_handle: AppHandle<R>, request: CopyJobReques
         mhl_path,
         cancelled: outcome.cancelled,
     };
-    let _ = transfer_log::save_log(&app_handle, &log_entry);
-    // OffShoot's "Include Transfer Logs ... on Destination" -- the JSON log
-    // is always saved locally (above); this additionally drops a copy at
-    // the destination root, mirroring where the MHL already always lands.
+    let _ = transfer_log::save_log(app_handle, &log_entry);
     if options.save_log_to_destination {
-        let _ = transfer_log::save_log_to_dir(&destination, &log_entry);
+        let _ = transfer_log::save_log_to_dir(destination, &log_entry);
     }
 
     if outcome.cancelled {
         let _ = app_handle.emit(
             CANCELLED_EVENT,
             CancelledPayload {
-                job_id: job_id.clone(),
+                job_id: job_id.to_string(),
             },
         );
     } else {
         let _ = app_handle.emit(
             COMPLETE_EVENT,
             CompletePayload {
-                job_id: job_id.clone(),
+                job_id: job_id.to_string(),
                 files_copied: outcome.files_copied,
                 bytes_copied: outcome.bytes_copied,
                 failed_files: outcome.failed_files.clone(),
@@ -1694,18 +1836,61 @@ pub fn run_copy_job<R: Runtime>(app_handle: AppHandle<R>, request: CopyJobReques
         );
     }
 
-    app_handle.state::<JobRegistry>().remove(&job_id);
-    outcome
+    app_handle.state::<JobRegistry>().remove(job_id);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
 
     struct NoopSink;
     impl ProgressSink for NoopSink {
         fn on_scan(&self, _total_files: u64, _total_bytes: u64) {}
         fn on_progress(&self, _payload: ProgressPayload) {}
+    }
+
+    struct CountingReader {
+        data: Vec<u8>,
+        pos: usize,
+        reads: u32,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            self.reads += 1;
+            let n = (self.data.len() - self.pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn one_read_is_written_to_every_lane() {
+        let mut reader = CountingReader {
+            data: vec![7u8; 10],
+            pos: 0,
+            reads: 0,
+        };
+        let mut first = Vec::new();
+        let mut second = Vec::new();
+        let mut buffer = [0u8; 4];
+        let mut writers: [&mut dyn Write; 2] = [&mut first, &mut second];
+        let (bytes, cancelled) =
+            copy_chunks_to_writers(&mut reader, &mut writers, &mut buffer, || false, |_| {})
+                .unwrap();
+        assert!(!cancelled);
+        assert_eq!(bytes, 10);
+        assert_eq!(first, vec![7u8; 10]);
+        assert_eq!(second, first);
+        assert_eq!(
+            reader.reads, 3,
+            "three source reads, not three per destination"
+        );
     }
 
     struct SwapSelectedFileForLinkOnScan {

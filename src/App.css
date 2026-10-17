@@ -63,3 +63,18 @@ input[type="checkbox"],
 input[type="radio"] {
   accent-color: #19ed60;
 }
+
+@keyframes endpoint-settle {
+  from {
+    transform: translateY(-8px);
+    opacity: 0;
+  }
+  to {
+    transform: none;
+    opacity: 1;
+  }
+}
+
+.endpoint-settle {
+  animation: endpoint-settle 180ms ease-out;
+}

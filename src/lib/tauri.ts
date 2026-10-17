@@ -307,6 +307,16 @@ export function renameDisk(mountPoint: string, label: string): Promise<void> {
   return invoke<void>("rename_disk", { mountPoint, label });
 }
 
+/** Maps a UNC share to a drive letter. No password is sent or stored. */
+export function mapNetworkDrive(driveLetter: string, uncPath: string): Promise<void> {
+  return invoke<void>("map_network_drive", { driveLetter, uncPath });
+}
+
+/** Disconnects a mapped drive letter. The backend rejects the system drive. */
+export function disconnectNetworkDrive(driveLetter: string): Promise<void> {
+  return invoke<void>("disconnect_network_drive", { driveLetter });
+}
+
 export function setPreventSleepEnabled(enabled: boolean): Promise<void> {
   return invoke<void>("set_prevent_sleep", { enabled });
 }
@@ -315,7 +325,7 @@ export function setQueueMode(mode: QueueMode): Promise<void> {
   return invoke<void>("set_queue_mode", { mode });
 }
 
-/** Returns the absolute path to the generated report HTML file. */
+/** Returns the absolute path of the generated HTML, CSV, PDF, or JSON report. */
 export function generateReport(request: ReportRequest): Promise<string> {
   return invoke<string>("generate_report", { request });
 }

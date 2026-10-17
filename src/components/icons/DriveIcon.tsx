@@ -1,14 +1,40 @@
 interface DriveIconProps {
   removable?: boolean;
+  cloud?: boolean;
   className?: string;
 }
 
+/** Cloud, phone, and UNC mounts use the cloud glyph instead of a drive outline. */
+export function isCloudDisk(disk: { fileSystem: string; mountPoint: string }): boolean {
+  return (
+    disk.fileSystem === "Cloud" ||
+    disk.fileSystem === "MTP" ||
+    disk.mountPoint.startsWith("\\\\")
+  );
+}
+
 /**
- * Small hand-drawn outline icons distinguishing removable media (memory
- * card shape) from fixed/internal drives (rectangle + activity dot) --
- * deliberately not a copy of any third-party icon set.
+ * Outline glyphs for a memory card, a fixed disk, or a network/cloud volume.
+ * Drawn for this app -- not a copy of another product's icon set.
  */
-export function DriveIcon({ removable, className }: DriveIconProps) {
+export function DriveIcon({ removable, cloud, className }: DriveIconProps) {
+  if (cloud) {
+    return (
+      <svg
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        className={className}
+        aria-hidden="true"
+      >
+        <path d="M7.2 17.5h9.6a3.4 3.4 0 0 0 .5-6.8 4.8 4.8 0 0 0-9.2-1.3 3.1 3.1 0 0 0-.9 8.1Z" />
+      </svg>
+    );
+  }
+
   if (removable) {
     return (
       <svg

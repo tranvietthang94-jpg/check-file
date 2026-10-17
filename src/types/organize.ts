@@ -53,6 +53,8 @@ export interface OrganizeSettings {
   skipModificationDateCheck: boolean;
   /** Skips the Broken Media (0-byte file) alert and just proceeds with the copy. */
   autoContinueOnBrokenMedia: boolean;
+  /** Replaces spaces with `_` in the rendered destination path. */
+  forceUnderscores: boolean;
 }
 
 export function defaultOrganizeSettings(): OrganizeSettings {
@@ -70,5 +72,6 @@ export function defaultOrganizeSettings(): OrganizeSettings {
     autoLabel: { enabled: false, template: "{Source Name}_{Counter}", startCounter: 1, counterPadding: 3 },
     skipModificationDateCheck: false,
     autoContinueOnBrokenMedia: false,
+    forceUnderscores: false,
   };
 }

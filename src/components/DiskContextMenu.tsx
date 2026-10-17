@@ -11,6 +11,9 @@ export interface DiskContextMenuItem {
   onSelect?: () => void;
   disabled?: boolean;
   danger?: boolean;
+  /** Draws a group divider above this row. Not a menu item, so keyboard
+   * movement still lands only on real actions. */
+  separatorBefore?: boolean;
   /** Renders as a "▶" flyout submenu instead of a clickable action, mirroring
    * OffShoot's "Source Folder ▶" / "Destination Folder ▶" / "Verification ▶". */
   children?: DiskContextMenuItem[];
@@ -56,6 +59,7 @@ function MenuItems({
     >
       {items.map((item, i) => (
         <div key={i} className="context-menu-row relative" onMouseEnter={() => setOpenIndex(i)}>
+          {item.separatorBefore && <div role="separator" className="mx-2 my-1 h-px bg-neutral-700" />}
           <button
             type="button"
             role="menuitem"

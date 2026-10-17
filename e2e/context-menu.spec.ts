@@ -50,6 +50,21 @@ test("submenu remains reachable and stays inside the viewport", async ({ page })
   expect(box!.y + box!.height).toBeLessThanOrEqual(892);
 });
 
+test("unused role is disabled on a free disk and returns an assigned disk to the grid", async ({ page }) => {
+  const freeCard = page.getByTestId("available-disk-card").first();
+  await freeCard.click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "Đặt làm không dùng" })).toBeDisabled();
+  await page.keyboard.press("Escape");
+
+  const destination = page.getByTestId("destination-endpoint-card");
+  await expect(destination).toHaveCount(1);
+  await destination.click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Đặt làm không dùng" }).click();
+
+  await expect(destination).toHaveCount(0);
+  await expect(page.getByTestId("available-disk-card").filter({ hasText: "DATA" })).toHaveCount(1);
+});
+
 test("keyboard opens and closes a submenu", async ({ page }) => {
   await page.getByTestId("available-disk-card").first().click({ button: "right" });
   await page.keyboard.press("ArrowDown");

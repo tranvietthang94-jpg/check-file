@@ -7,12 +7,15 @@ mod dedup;
 mod disks;
 mod eject;
 pub mod explorer_integration;
+mod fanout;
 pub mod finder_integration;
 mod media_scan;
 mod metadata;
 mod mhl;
+mod network_drive;
 mod organize;
 mod path_safety;
+mod pdf_font;
 mod power;
 mod presets;
 mod queue;
@@ -63,6 +66,8 @@ pub fn run() {
             commands::list_transfer_logs,
             commands::eject_disk,
             commands::rename_disk,
+            commands::map_network_drive,
+            commands::disconnect_network_drive,
             commands::set_prevent_sleep,
             commands::set_queue_mode,
             commands::generate_report,

@@ -28,6 +28,16 @@ const BUILTIN_TOKENS: TemplateToken[] = [
   ...DATE_SUB_TOKENS.map((t) => ({ name: t, group: "Ngày quay" })),
   ...DATE_SUB_TOKENS.map((t) => ({ name: `File ${t}`, group: "Ngày tệp" })),
   ...DATE_SUB_TOKENS.map((t) => ({ name: `Content ${t}`, group: "Ngày nội dung" })),
+  { name: "source", group: "Bí danh" },
+  { name: "date", group: "Bí danh" },
+  { name: "date:YYYY-MM-DD", group: "Bí danh" },
+  { name: "year", group: "Bí danh" },
+  { name: "month", group: "Bí danh" },
+  { name: "counter", group: "Bí danh" },
+  { name: "reel", group: "Bí danh" },
+  { name: "Reel", group: "Bí danh" },
+  { name: "camera", group: "Bí danh" },
+  { name: "Camera", group: "Bí danh" },
 ];
 
 const NOW = new Date();
@@ -38,6 +48,8 @@ const PREVIEW_CONTEXT = {
   fileStem: "C0001",
   fileExtension: "MP4",
   now: NOW,
+  reel: "A001",
+  camera: "A",
 };
 
 function parseList(value: string): string[] {
@@ -73,6 +85,7 @@ function PresetsSection() {
   const autoLabel = useOrganizeStore((s) => s.autoLabel);
   const skipModificationDateCheck = useOrganizeStore((s) => s.skipModificationDateCheck);
   const autoContinueOnBrokenMedia = useOrganizeStore((s) => s.autoContinueOnBrokenMedia);
+  const forceUnderscores = useOrganizeStore((s) => s.forceUnderscores);
   const loadOrganizeSettings = useOrganizeStore((s) => s.loadSettings);
 
   const [newName, setNewName] = useState("");
@@ -104,6 +117,7 @@ function PresetsSection() {
           autoLabel,
           skipModificationDateCheck,
           autoContinueOnBrokenMedia,
+          forceUnderscores,
         },
       });
       setNewName("");
@@ -200,6 +214,7 @@ export function OrganizePreferences() {
   const autoLabel = useOrganizeStore((s) => s.autoLabel);
   const skipModificationDateCheck = useOrganizeStore((s) => s.skipModificationDateCheck);
   const autoContinueOnBrokenMedia = useOrganizeStore((s) => s.autoContinueOnBrokenMedia);
+  const forceUnderscores = useOrganizeStore((s) => s.forceUnderscores);
 
   const setRenameTemplate = useOrganizeStore((s) => s.setRenameTemplate);
   const setFolderTemplate = useOrganizeStore((s) => s.setFolderTemplate);
@@ -209,6 +224,7 @@ export function OrganizePreferences() {
   const setBundleIgnore = useOrganizeStore((s) => s.setBundleIgnore);
   const setIgnoreEmptyFolders = useOrganizeStore((s) => s.setIgnoreEmptyFolders);
   const setFlatten = useOrganizeStore((s) => s.setFlatten);
+  const setForceUnderscores = useOrganizeStore((s) => s.setForceUnderscores);
   const setContentDateExcludedExtensions = useOrganizeStore((s) => s.setContentDateExcludedExtensions);
   const addElement = useOrganizeStore((s) => s.addElement);
   const removeElement = useOrganizeStore((s) => s.removeElement);
@@ -271,6 +287,7 @@ export function OrganizePreferences() {
       autoLabel,
       skipModificationDateCheck,
       autoContinueOnBrokenMedia,
+      forceUnderscores,
     },
     {
       ...PREVIEW_CONTEXT,
@@ -325,6 +342,22 @@ export function OrganizePreferences() {
         >
           Xem trước: {preview}
         </p>
+
+        <Checkbox
+          align="start"
+          checked={forceUnderscores}
+          onChange={(e) => setForceUnderscores(e.currentTarget.checked)}
+          label={
+            <span>
+              <span className="text-[10px] uppercase tracking-wide text-neutral-500">
+                Thay khoảng trắng bằng dấu gạch dưới
+              </span>
+              <span className="block text-neutral-500">
+                Đường dẫn đích dùng _ thay cho dấu cách -- phù hợp ổ NAS và Linux.
+              </span>
+            </span>
+          }
+        />
 
         <label className="flex items-center gap-2 text-xs">
           <span className="text-[10px] uppercase tracking-wide text-neutral-500">

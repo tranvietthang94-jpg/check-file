@@ -103,6 +103,25 @@ impl JobQueue {
         state.active.retain(|j| j.job_id != job_id);
         self.condvar.notify_all();
     }
+
+    pub fn mode(&self) -> QueueMode {
+        self.state.lock().unwrap().mode
+    }
+
+    /// Adds a job to the active set without consulting `can_admit`. Used when
+    /// several destinations are one shared read: only the leader waited for a
+    /// slot, and the other lanes must still count as running so a later group
+    /// does not start over the top of them.
+    pub fn force_admit(&self, job_id: &str, group_id: &str) {
+        let mut state = self.state.lock().unwrap();
+        if state.active.iter().any(|job| job.job_id == job_id) {
+            return;
+        }
+        state.active.push(ActiveJob {
+            job_id: job_id.to_string(),
+            group_id: group_id.to_string(),
+        });
+    }
 }
 
 #[cfg(test)]

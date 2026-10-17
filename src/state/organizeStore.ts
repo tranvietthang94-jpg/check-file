@@ -33,6 +33,7 @@ interface OrganizeState extends OrganizeSettings {
   setAutoLabelCounterPadding: (value: number) => void;
   setSkipModificationDateCheck: (value: boolean) => void;
   setAutoContinueOnBrokenMedia: (value: boolean) => void;
+  setForceUnderscores: (value: boolean) => void;
   /** Replaces every field at once -- used when applying a loaded preset. */
   loadSettings: (settings: OrganizeSettings) => void;
 }
@@ -105,7 +106,8 @@ export const useOrganizeStore = create<OrganizeState>()(
     set({ skipModificationDateCheck }),
   setAutoContinueOnBrokenMedia: (autoContinueOnBrokenMedia) =>
     set({ autoContinueOnBrokenMedia }),
-  loadSettings: (settings) => set({ ...settings }),
+  setForceUnderscores: (forceUnderscores) => set({ forceUnderscores }),
+  loadSettings: (settings) => set({ ...defaultOrganizeSettings(), ...settings }),
     }),
     {
       name: "offloadkit-organize-v1",
@@ -123,6 +125,7 @@ export const useOrganizeStore = create<OrganizeState>()(
         autoLabel: state.autoLabel,
         skipModificationDateCheck: state.skipModificationDateCheck,
         autoContinueOnBrokenMedia: state.autoContinueOnBrokenMedia,
+        forceUnderscores: state.forceUnderscores,
       }),
     },
   ),

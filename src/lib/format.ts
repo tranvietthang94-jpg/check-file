@@ -6,6 +6,17 @@ export function formatBytes(bytes: number): string {
   return `${value.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
 }
 
+/** Disk-grid capacity. Terabytes keep two decimals (`5.05 TB`); gigabytes round
+ * to a whole number so a destination can read `257 GB`. */
+export function formatCapacity(bytes: number): string {
+  if (bytes <= 0) return "0 B";
+  const tb = bytes / 1024 ** 4;
+  if (tb >= 1) return `${tb.toFixed(2)} TB`;
+  const gb = bytes / 1024 ** 3;
+  if (gb >= 1) return `${gb.toFixed(0)} GB`;
+  return formatBytes(bytes);
+}
+
 export function formatSpeed(bytesPerSec: number): string {
   return `${formatBytes(bytesPerSec)}/s`;
 }

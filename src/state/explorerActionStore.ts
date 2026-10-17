@@ -158,6 +158,7 @@ async function applyRequest(request: ExplorerRequest): Promise<string> {
       autoLabel: organizeState.autoLabel,
       skipModificationDateCheck: organizeState.skipModificationDateCheck,
       autoContinueOnBrokenMedia: organizeState.autoContinueOnBrokenMedia,
+      forceUnderscores: organizeState.forceUnderscores,
     };
     const sourceLabel = endpoints.source.label || pathLabel(endpoints.source.path);
     const destinationLabel = endpoints.destination.label || pathLabel(endpoints.destination.path);

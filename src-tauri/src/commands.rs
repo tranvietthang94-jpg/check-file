@@ -137,6 +137,20 @@ pub fn rename_disk(mount_point: String, label: String) -> Result<(), String> {
     crate::volume_rename::rename_volume(&mount_point, &label).map_err(|e| e.to_string())
 }
 
+/// Maps `unc_path` to `drive_letter` with `net use`. No password is accepted
+/// or stored; Windows uses the signed-in user's credentials.
+#[tauri::command]
+pub fn map_network_drive(drive_letter: String, unc_path: String) -> Result<(), String> {
+    crate::network_drive::map_network_drive(&drive_letter, &unc_path)
+}
+
+/// Disconnects a previously mapped drive letter. The system drive is rejected
+/// before `net use` runs.
+#[tauri::command]
+pub fn disconnect_network_drive(drive_letter: String) -> Result<(), String> {
+    crate::network_drive::disconnect_network_drive(&drive_letter)
+}
+
 #[tauri::command]
 pub fn set_prevent_sleep(registry: State<JobRegistry>, enabled: bool) {
     registry.set_sleep_prevention_enabled(enabled);
