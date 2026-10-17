@@ -8,9 +8,9 @@ OffloadKit helps copy camera media safely from a source drive to one or more bac
 
 ## Current release
 
-**v0.1.5 — Phase 14: macOS Finder Quick Actions**
+**v0.1.6 — local offload parity**
 
-This release adds opt-in macOS Finder Quick Actions for Source, Destination, Copy and Paste, backed by native file-URL pasteboard support and the existing fail-closed selected-copy pipeline. Windows Explorer integration remains supported.
+This release adds organize templates, single-read fan-out copy, HTML/CSV/JSON/PDF reports with embedded Vietnamese text, mapped network drives, a grouped Explorer menu, Explorer file drops, and disk-tile motion. Finder Quick Actions from v0.1.5 remain supported.
 
 Download installers from the [Releases](https://github.com/tranvietthang94-jpg/check-file/releases) page.
 
@@ -66,20 +66,17 @@ These pathname checks and filesystem mutations are separate operating-system ope
 
 ## Verification status
 
-Latest local verification for v0.1.5:
+Latest local verification for v0.1.6:
 
 ```text
 Frontend build:                         PASS
-Playwright E2E:                         41/41 PASS
-Rust default suite:                     222 PASS, 1 ignored
-Finder renderer/install tests:          6/6 PASS
-Clippy (all targets, warnings denied):  PASS
-Rust formatting check:                  PASS
-npm audit:                              0 vulnerabilities
-Real-file repair smoke test:            PASS
+Playwright E2E:                         43/43 PASS
+Rust lib (`--skip real_repair_smoke`):  236 PASS, 1 ignored
+Windows installers:                     built locally
+macOS installers:                       built by the v0.1.6 tag workflow
 ```
 
-The real-file repair smoke test used a copy of an Adobe Premiere Pro Auto-Save project, intentionally corrupted the copy, repaired it from the Auto-Save source, verified the repaired result, checked `.ofkit-corrupt` evidence, and removed only the temporary repair folder. The separately invoked Phase 13 smoke exercised the native Windows File Drop clipboard and a real selected-path copy; it preserved both Source files, copied only the selected files, and left its printed temporary smoke tree available for inspection. The build workflow now runs Finder renderer/install and native pasteboard smoke tests on separate Intel and Apple Silicon macOS runners; that remote matrix is not claimed as executed until the workflow actually runs.
+The Premiere repair smoke was not rerun for this release because the real Auto-Save fixture is not on this machine. The native Windows File Drop smoke stays ignored. The `v0.1.6` workflow runs Finder renderer/install and native pasteboard checks on the Intel and Apple Silicon macOS runners.
 
 ## Platforms and installers
 
