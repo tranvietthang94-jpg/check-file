@@ -783,31 +783,45 @@ pub(crate) struct SharedRead {
     pub source_hash: Option<String>,
     pub legacy_hash: Option<String>,
     pub cancelled: bool,
+    /// One slot per lane, in lane order: `Some(message)` when that lane's
+    /// staging file could not be opened, written or flushed. The other lanes
+    /// are unaffected.
+    pub lane_errors: Vec<Option<String>>,
 }
 
 /// Reads `reader` once and writes every chunk to every writer. `reads` of the
 /// source do not multiply by the writer count — that is the single-read
 /// multi-write lane. `on_chunk` sees each chunk once, after it has been
 /// written, so a hasher can cover the bytes that actually went out.
+///
+/// A writer that fails (full or unplugged destination) is recorded in the
+/// returned per-writer error list and skipped from then on; the remaining
+/// writers keep receiving every chunk. Only a source read error is `Err`.
 pub(crate) fn copy_chunks_to_writers(
     reader: &mut dyn Read,
     writers: &mut [&mut dyn Write],
     buffer: &mut [u8],
     mut cancelled: impl FnMut() -> bool,
     mut on_chunk: impl FnMut(&[u8]),
-) -> std::io::Result<(u64, bool)> {
+) -> std::io::Result<(u64, bool, Vec<Option<std::io::Error>>)> {
     let mut bytes = 0u64;
+    let mut errors: Vec<Option<std::io::Error>> = writers.iter().map(|_| None).collect();
     loop {
         if cancelled() {
-            return Ok((bytes, true));
+            return Ok((bytes, true, errors));
         }
         let n = reader.read(buffer)?;
-        if n == 0 {
-            return Ok((bytes, false));
+        // Nothing left to read, or no writer left to feed.
+        if n == 0 || (!errors.is_empty() && errors.iter().all(Option::is_some)) {
+            return Ok((bytes, false, errors));
         }
         let chunk = &buffer[..n];
-        for writer in writers.iter_mut() {
-            writer.write_all(chunk)?;
+        for (writer, error) in writers.iter_mut().zip(errors.iter_mut()) {
+            if error.is_none() {
+                if let Err(err) = writer.write_all(chunk) {
+                    *error = Some(err);
+                }
+            }
         }
         on_chunk(chunk);
         bytes += n as u64;
@@ -835,14 +849,30 @@ pub(crate) fn read_once_write_many(
             source_hash: None,
             legacy_hash: None,
             cancelled: false,
+            lane_errors: Vec::new(),
         });
     }
     crate::path_safety::revalidate_source(source_root, source_file)?;
     let mut src_file = fs::File::open(source_file)?;
-    let mut staging_files = Vec::with_capacity(lanes.len());
-    for (destination_root, staging) in lanes {
-        crate::path_safety::revalidate_destination(destination_root, staging)?;
-        staging_files.push(fs::File::create(staging)?);
+    let mut lane_errors: Vec<Option<String>> = vec![None; lanes.len()];
+    // (lane index, staging file) for every lane that could be opened.
+    let mut staging_files: Vec<(usize, fs::File)> = Vec::with_capacity(lanes.len());
+    for (lane_index, (destination_root, staging)) in lanes.iter().enumerate() {
+        match crate::path_safety::revalidate_destination(destination_root, staging)
+            .and_then(|()| fs::File::create(staging))
+        {
+            Ok(file) => staging_files.push((lane_index, file)),
+            Err(err) => lane_errors[lane_index] = Some(err.to_string()),
+        }
+    }
+    if staging_files.is_empty() {
+        return Ok(SharedRead {
+            bytes: 0,
+            source_hash: None,
+            legacy_hash: None,
+            cancelled: false,
+            lane_errors,
+        });
     }
     let mut hasher = compute_hash.then(|| StreamingHasher::new(checksum_algorithm));
     let mut legacy_hasher = compute_hash
@@ -851,9 +881,9 @@ pub(crate) fn read_once_write_many(
         .map(StreamingHasher::new);
     let mut writers: Vec<&mut dyn Write> = staging_files
         .iter_mut()
-        .map(|f| f as &mut dyn Write)
+        .map(|(_, f)| f as &mut dyn Write)
         .collect();
-    let (bytes, cancelled) = copy_chunks_to_writers(
+    let (bytes, cancelled, write_errors) = copy_chunks_to_writers(
         &mut src_file,
         &mut writers,
         buffer,
@@ -868,10 +898,14 @@ pub(crate) fn read_once_write_many(
         },
     )?;
     drop(writers);
-    if !cancelled {
-        for file in &staging_files {
+    for ((lane_index, file), write_error) in staging_files.iter().zip(write_errors) {
+        if let Some(err) = write_error {
+            lane_errors[*lane_index] = Some(err.to_string());
+        } else if !cancelled {
             let _ = file.set_modified(source_modified);
-            file.sync_all()?;
+            if let Err(err) = file.sync_all() {
+                lane_errors[*lane_index] = Some(err.to_string());
+            }
         }
     }
     Ok(SharedRead {
@@ -879,6 +913,7 @@ pub(crate) fn read_once_write_many(
         source_hash: hasher.map(|h| h.finalize_hex()),
         legacy_hash: legacy_hasher.map(|h| h.finalize_hex()),
         cancelled,
+        lane_errors,
     })
 }
 
@@ -1117,7 +1152,10 @@ fn run_copy_core_inner(
     // source again -- the file itself still gets copied and, in
     // Source & Destination mode, the destination is still independently
     // re-read and compared, so no integrity guarantee is weakened.
-    let source_mhl_index = if compute_hash {
+    // Only reused where the destination is still read back and compared
+    // against it. In Source mode nothing would ever read real bytes, so a
+    // file that rotted since the MHL was written would be recorded as verified.
+    let source_mhl_index = if verification_mode == VerificationMode::SourceAndDestination {
         mhl::load_source_mhl_index(source)
     } else {
         HashMap::new()
@@ -1355,7 +1393,9 @@ fn run_copy_core_inner(
             // verification mode would do) so Reports/MHLs get a real
             // checksum -- only the write side skips the redundant
             // copy-then-delete dance a cross-volume Move needs.
-            let (hash, legacy_hash) = if compute_hash_for_this_file {
+            // Never reuses a source-MHL checksum: a rename has no destination
+            // re-read to check that checksum against.
+            let (hash, legacy_hash) = if compute_hash {
                 if let Err(err) = crate::path_safety::revalidate_source(source, &entry.absolute) {
                     failed_files.push(FailedFile {
                         path: copy_display.clone(),
@@ -1923,10 +1963,11 @@ mod tests {
         let mut second = Vec::new();
         let mut buffer = [0u8; 4];
         let mut writers: [&mut dyn Write; 2] = [&mut first, &mut second];
-        let (bytes, cancelled) =
+        let (bytes, cancelled, errors) =
             copy_chunks_to_writers(&mut reader, &mut writers, &mut buffer, || false, |_| {})
                 .unwrap();
         assert!(!cancelled);
+        assert!(errors.iter().all(Option::is_none));
         assert_eq!(bytes, 10);
         assert_eq!(first, vec![7u8; 10]);
         assert_eq!(second, first);
@@ -1934,6 +1975,37 @@ mod tests {
             reader.reads, 3,
             "three source reads, not three per destination"
         );
+    }
+
+    struct FullDisk;
+    impl Write for FullDisk {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("disk full"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failing_lane_does_not_stop_the_other_lanes() {
+        let mut reader = CountingReader {
+            data: vec![7u8; 10],
+            pos: 0,
+            reads: 0,
+        };
+        let mut good = Vec::new();
+        let mut full = FullDisk;
+        let mut buffer = [0u8; 4];
+        let mut writers: [&mut dyn Write; 2] = [&mut full, &mut good];
+        let (bytes, cancelled, errors) =
+            copy_chunks_to_writers(&mut reader, &mut writers, &mut buffer, || false, |_| {})
+                .unwrap();
+        assert!(!cancelled);
+        assert_eq!(bytes, 10);
+        assert!(errors[0].is_some());
+        assert!(errors[1].is_none());
+        assert_eq!(good, vec![7u8; 10]);
     }
 
     struct SwapSelectedFileForLinkOnScan {
@@ -3280,7 +3352,7 @@ mod tests {
     }
 
     #[test]
-    fn mhl_awareness_reuses_a_matching_source_checksum_instead_of_rehashing() {
+    fn mhl_awareness_reuses_a_source_checksum_only_when_the_destination_is_checked() {
         let src_dir = tempfile::tempdir().unwrap();
         let dst_dir = tempfile::tempdir().unwrap();
         let src_file = src_dir.path().join("clip.mp4");
@@ -3309,24 +3381,27 @@ mod tests {
         )
         .unwrap();
 
-        let cancel_flag = AtomicBool::new(false);
-        let outcome = run_copy_core(
-            &NoopSink,
-            "job-mhl-awareness".to_string(),
-            src_dir.path(),
-            dst_dir.path(),
-            &cancel_flag,
-            crate::copy_engine::CopyOptions::new(
-                VerificationMode::Source,
-                ChecksumAlgorithm::Xxh64,
-                "Source",
-                &OrganizeSettings::default(),
-                false,
-                false,
-                None,
-            ),
-        );
+        let run = |mode: VerificationMode, destination: &Path| {
+            run_copy_core(
+                &NoopSink,
+                "job-mhl-awareness".to_string(),
+                src_dir.path(),
+                destination,
+                &AtomicBool::new(false),
+                crate::copy_engine::CopyOptions::new(
+                    mode,
+                    ChecksumAlgorithm::Xxh64,
+                    "Source",
+                    &OrganizeSettings::default(),
+                    false,
+                    false,
+                    None,
+                ),
+            )
+        };
 
+        // Source mode never reads the destination, so it must hash for real.
+        let outcome = run(VerificationMode::Source, dst_dir.path());
         assert!(outcome.failed_files.is_empty());
         let clip_verification = outcome
             .verified_files
@@ -3334,9 +3409,20 @@ mod tests {
             .find(|f| f.path == "clip.mp4")
             .expect("clip.mp4 should have been copied and verified");
         assert_eq!(
-            clip_verification.checksum, "deadbeefdeadbeef",
-            "the reused MHL checksum should be recorded, proving the source wasn't rehashed"
+            clip_verification.checksum,
+            checksum::hash_file(&src_file, ChecksumAlgorithm::Xxh64).unwrap(),
+            "Source mode must not record a checksum it never computed"
         );
+
+        // Source & Destination reuses it, and the destination re-read then
+        // catches that the bytes do not match the bogus value.
+        let second_dst = tempfile::tempdir().unwrap();
+        let outcome = run(VerificationMode::SourceAndDestination, second_dst.path());
+        assert!(
+            outcome.failed_files.iter().any(|f| f.path == "clip.mp4"),
+            "the reused checksum must be checked against the destination"
+        );
+        assert!(!second_dst.path().join("clip.mp4").exists());
     }
 
     #[test]

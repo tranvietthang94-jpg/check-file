@@ -36,16 +36,24 @@ function ReportCard({
   onRepair: (relativePath: string) => void;
 }) {
   const problems = report.results.filter((r) => r.status !== "verified" && r.status !== "noChecksumRecorded");
+  // Entries with no usable checksum were only size-checked: never green.
+  const unchecked = report.results.filter((r) => r.status === "noChecksumRecorded").length;
   return (
     <Panel className="px-2 py-1.5 text-xs">
       <div className="flex items-center justify-between gap-2">
         <span className="truncate font-mono" title={report.mhlPath}>
           {report.mhlPath}
         </span>
-        <Badge tone={problems.length === 0 ? "green" : "red"}>
-          {problems.length === 0
-            ? `${report.results.length} hợp lệ`
-            : `${problems.length} vấn đề`}
+        <Badge
+          tone={
+            problems.length > 0 ? "red" : unchecked > 0 || report.results.length === 0 ? "orange" : "green"
+          }
+        >
+          {problems.length > 0
+            ? `${problems.length} vấn đề`
+            : unchecked > 0
+              ? `${unchecked} chưa kiểm checksum`
+              : `${report.results.length} hợp lệ`}
         </Badge>
       </div>
       <ul className="mt-1 flex flex-col gap-0.5">

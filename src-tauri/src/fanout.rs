@@ -201,7 +201,11 @@ pub fn run_fanout_core(
         &organize.content_date_excluded_extensions,
     );
     let compute_hash = options.verification_mode != copy_engine::VerificationMode::Transfer;
-    let source_mhl_index = if compute_hash {
+    // See copy_engine: a source MHL is only trusted when the destination is
+    // read back and compared against it.
+    let source_mhl_index = if options.verification_mode
+        == copy_engine::VerificationMode::SourceAndDestination
+    {
         mhl::load_source_mhl_index(source)
     } else {
         std::collections::HashMap::new()
@@ -408,7 +412,16 @@ pub fn run_fanout_core(
             }
             Ok(shared) => {
                 let source_hash = shared.source_hash.clone().or(known_hash);
-                for (index, staging) in &stagings {
+                for ((index, staging), lane_error) in stagings.iter().zip(&shared.lane_errors) {
+                    // This lane's own destination failed; the others carry on.
+                    if let Some(message) = lane_error {
+                        copy_engine::remove_staging_file(&lanes[*index].destination, staging);
+                        lanes[*index].failed_files.push(FailedFile {
+                            path: relative_display.clone(),
+                            message: message.clone(),
+                        });
+                        continue;
+                    }
                     let dest_path = dest_paths[*index].as_ref().unwrap().clone();
                     // Duplicate Detection may have renamed this lane's copy:
                     // everything recorded below must use the name on disk.

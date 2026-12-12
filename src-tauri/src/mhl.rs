@@ -219,6 +219,7 @@ fn algorithm_for_hash_tag(tag: &str) -> Option<ChecksumAlgorithm> {
         "xxh128" => Some(ChecksumAlgorithm::Xxh128),
         "md5" => Some(ChecksumAlgorithm::Md5),
         "sha1" => Some(ChecksumAlgorithm::Sha1),
+        "c4" => Some(ChecksumAlgorithm::C4),
         _ => None,
     }
 }
@@ -748,6 +749,20 @@ pub fn verify_mhls_in_folder(folder: &Path) -> io::Result<Vec<MhlVerifyReport>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_written_hash_tag_is_read_back_as_its_algorithm() {
+        for algorithm in [
+            ChecksumAlgorithm::Xxh64,
+            ChecksumAlgorithm::Xxh3,
+            ChecksumAlgorithm::Xxh128,
+            ChecksumAlgorithm::Md5,
+            ChecksumAlgorithm::Sha1,
+            ChecksumAlgorithm::C4,
+        ] {
+            assert_eq!(algorithm_for_hash_tag(hash_tag(algorithm)), Some(algorithm));
+        }
+    }
     use std::time::Duration;
 
     fn sample_entry() -> MhlFileEntry {

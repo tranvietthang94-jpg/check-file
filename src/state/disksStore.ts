@@ -117,7 +117,23 @@ export const useDisksStore = create<DisksState>((set, get) => ({
       hiddenDiskIds: state.hiddenDiskIds.filter((id) => id !== diskId),
     })),
 
-  setDisks: (disks) => set({ disks }),
+  setDisks: (disks) => {
+    // An endpoint tied to a disk that is gone must not be reused (with its
+    // old label) by the next card mounted at the same drive letter.
+    const present = new Set(disks.map((disk) => disk.id));
+    const stale = (endpoint: Endpoint) => endpoint.diskId !== null && !present.has(endpoint.diskId);
+    const { sources, destinations } = get();
+    if (!sources.some(stale) && !destinations.some(stale)) {
+      set({ disks });
+      return;
+    }
+    set({
+      disks,
+      sources: sources.filter((endpoint) => !stale(endpoint)),
+      destinations: destinations.filter((endpoint) => !stale(endpoint)),
+    });
+    get().recomputeAutoLabels();
+  },
   setEndpoints: (sources, destinations) => set({ sources, destinations }),
 
   addSource: (diskId) => {
