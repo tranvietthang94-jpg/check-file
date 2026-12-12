@@ -1774,7 +1774,7 @@ pub struct TransferOptions {
 }
 
 impl TransferOptions {
-    fn copy_options(&self) -> CopyOptions<'_> {
+    pub(crate) fn copy_options(&self) -> CopyOptions<'_> {
         CopyOptions::new(
             self.verification_mode,
             self.checksum_algorithm,
@@ -1843,6 +1843,42 @@ pub fn run_copy_job<R: Runtime>(app_handle: AppHandle<R>, request: CopyJobReques
     outcome
 }
 
+/// Writes the combined MHL (and the per-file ones when asked). Returns the
+/// MHL path plus the job's failures with any manifest that could not be
+/// written added, so a job never reports clean while its proof is missing.
+fn write_manifests(
+    destination: &Path,
+    options: &TransferOptions,
+    started_at: SystemTime,
+    finished_at: SystemTime,
+    outcome: &CopyOutcome,
+) -> (Option<String>, Vec<FailedFile>) {
+    let mut failed_files = outcome.failed_files.clone();
+    let mhl_path = match mhl::write_mhl(destination, &outcome.mhl_entries, started_at, finished_at)
+    {
+        Ok(path) => path.map(|p| p.display().to_string()),
+        Err(err) => {
+            failed_files.push(FailedFile {
+                path: destination.display().to_string(),
+                message: format!("could not write the MHL: {err}"),
+            });
+            None
+        }
+    };
+    if options.create_per_file_mhl {
+        let written =
+            mhl::write_per_file_mhls(destination, &outcome.mhl_entries, started_at, finished_at);
+        let missing = outcome.mhl_entries.len() - written.len();
+        if missing > 0 {
+            failed_files.push(FailedFile {
+                path: destination.display().to_string(),
+                message: format!("could not write {missing} per-file MHL(s)"),
+            });
+        }
+    }
+    (mhl_path, failed_files)
+}
+
 /// Writes the MHL and transfer log, then emits the terminal event. Shared by
 /// the single-destination job and the parallel fan-out so both leave the same
 /// audit trail. The complete/cancelled event is emitted only after the files
@@ -1857,16 +1893,10 @@ pub(crate) fn finish_job<R: Runtime>(
     finished_at: SystemTime,
     outcome: &CopyOutcome,
 ) {
-    let mhl_path = mhl::write_mhl(destination, &outcome.mhl_entries, started_at, finished_at)
-        .ok()
-        .flatten()
-        .map(|p| p.display().to_string());
+    let (mhl_path, mut failed_files) =
+        write_manifests(destination, options, started_at, finished_at, outcome);
 
-    if options.create_per_file_mhl {
-        mhl::write_per_file_mhls(destination, &outcome.mhl_entries, started_at, finished_at);
-    }
-
-    let log_entry = TransferLogEntry {
+    let mut log_entry = TransferLogEntry {
         job_id: job_id.to_string(),
         source_name: options.source_name.clone(),
         source: source.display().to_string(),
@@ -1877,7 +1907,7 @@ pub(crate) fn finish_job<R: Runtime>(
         finished_at: mhl::iso8601(finished_at),
         files_copied: outcome.files_copied,
         bytes_copied: outcome.bytes_copied,
-        failed_files: outcome.failed_files.clone(),
+        failed_files: failed_files.clone(),
         verified_files: outcome.verified_files.clone(),
         skipped_files: outcome.skipped_files.clone(),
         renamed_files: outcome.renamed_files.clone(),
@@ -1888,9 +1918,22 @@ pub(crate) fn finish_job<R: Runtime>(
         mhl_path,
         cancelled: outcome.cancelled,
     };
-    let _ = transfer_log::save_log(app_handle, &log_entry);
+    // The destination copy goes first so that, if it fails, the app's own
+    // log (written next) still records that it is missing.
     if options.save_log_to_destination {
-        let _ = transfer_log::save_log_to_dir(destination, &log_entry);
+        if let Err(err) = transfer_log::save_log_to_dir(destination, &log_entry) {
+            failed_files.push(FailedFile {
+                path: destination.display().to_string(),
+                message: format!("could not save the transfer log to the destination: {err}"),
+            });
+            log_entry.failed_files = failed_files.clone();
+        }
+    }
+    if let Err(err) = transfer_log::save_log(app_handle, &log_entry) {
+        failed_files.push(FailedFile {
+            path: job_id.to_string(),
+            message: format!("could not save the transfer log: {err}"),
+        });
     }
 
     if outcome.cancelled {
@@ -1907,7 +1950,7 @@ pub(crate) fn finish_job<R: Runtime>(
                 job_id: job_id.to_string(),
                 files_copied: outcome.files_copied,
                 bytes_copied: outcome.bytes_copied,
-                failed_files: outcome.failed_files.clone(),
+                failed_files,
                 verified_files: outcome.verified_files.clone(),
                 skipped_files: outcome.skipped_files.clone(),
                 renamed_files: outcome.renamed_files.clone(),
@@ -1975,6 +2018,45 @@ mod tests {
             reader.reads, 3,
             "three source reads, not three per destination"
         );
+    }
+
+    #[test]
+    fn a_manifest_that_cannot_be_written_fails_the_job() {
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        fs::write(source.path().join("clip.mov"), b"footage").unwrap();
+        let options = TransferOptions {
+            verification_mode: VerificationMode::SourceAndDestination,
+            checksum_algorithm: ChecksumAlgorithm::Xxh64,
+            source_name: "A-Cam".to_string(),
+            organize: OrganizeSettings::default(),
+            move_after_transfer: false,
+            move_same_volume: false,
+            legacy_checksum_algorithm: None,
+            save_log_to_destination: false,
+            create_per_file_mhl: true,
+        };
+        let outcome = run_copy_core(
+            &NoopSink,
+            "manifest".to_string(),
+            source.path(),
+            destination.path(),
+            &AtomicBool::new(false),
+            options.copy_options(),
+        );
+        assert!(outcome.failed_files.is_empty());
+        let now = SystemTime::now();
+
+        let (mhl_path, failed) = write_manifests(destination.path(), &options, now, now, &outcome);
+        assert!(mhl_path.is_some());
+        assert!(failed.is_empty());
+
+        // A destination that is gone (here: a plain file where the folder
+        // should be) cannot take either manifest.
+        let unwritable = destination.path().join("clip.mov");
+        let (mhl_path, failed) = write_manifests(&unwritable, &options, now, now, &outcome);
+        assert!(mhl_path.is_none());
+        assert_eq!(failed.len(), 2, "combined MHL and per-file MHL: {failed:?}");
     }
 
     struct FullDisk;

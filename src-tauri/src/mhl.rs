@@ -162,7 +162,11 @@ pub fn write_per_file_mhls(
             continue;
         };
         let mhl_path = parent.join(format!("{}.mhl", file_name.to_string_lossy()));
-        let xml = render_mhl(std::slice::from_ref(entry), started_at, finished_at);
+        // An MHL is verified against its own folder, so the sidecar names the
+        // file relative to itself, not to the destination root.
+        let mut entry = entry.clone();
+        entry.relative_path = file_name.to_string_lossy().into_owned();
+        let xml = render_mhl(std::slice::from_ref(&entry), started_at, finished_at);
         if crate::atomic_file::write_atomic(&mhl_path, xml.as_bytes()).is_ok() {
             written.push(mhl_path);
         }
@@ -1023,7 +1027,11 @@ mod tests {
         assert_eq!(written.len(), 1);
         assert_eq!(written[0], dir.path().join("CLIP").join("C0001.MP4.mhl"));
         let contents = fs::read_to_string(&written[0]).unwrap();
-        assert!(contents.contains("CLIP/C0001.MP4"));
+        assert_eq!(
+            parse_mhl(&contents).unwrap()[0].relative_path,
+            "C0001.MP4",
+            "the sidecar sits next to its file, so verify looks for it there"
+        );
     }
 
     #[test]
