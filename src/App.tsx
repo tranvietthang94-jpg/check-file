@@ -288,11 +288,24 @@ function App() {
     return () => unlisten?.();
   }, [setDisks, setEndpoints, setGroups, setJobs]);
 
+  // Auto Source adds a matching disk once, when it appears (or when the
+  // pattern changes) -- not on every disk refresh, which would put back a
+  // source the user just removed.
+  const autoSourced = useRef({ pattern: "", ids: new Set<string>() });
   useEffect(() => {
-    if (!autoSourceEnabled) return;
-    for (const disk of disks) {
-      if (disk.isRemovable && wildcardMatches(disk.name, autoSourcePattern)) addSource(disk.id);
+    if (!autoSourceEnabled) {
+      autoSourced.current.ids = new Set();
+      return;
     }
+    const previous =
+      autoSourced.current.pattern === autoSourcePattern ? autoSourced.current.ids : new Set<string>();
+    const ids = new Set<string>();
+    for (const disk of disks) {
+      if (!disk.isRemovable || !wildcardMatches(disk.name, autoSourcePattern)) continue;
+      ids.add(disk.id);
+      if (!previous.has(disk.id)) addSource(disk.id);
+    }
+    autoSourced.current = { pattern: autoSourcePattern, ids };
   }, [addSource, autoSourceEnabled, autoSourcePattern, disks]);
 
   useEffect(() => {

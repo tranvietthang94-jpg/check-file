@@ -59,7 +59,7 @@ function parseList(value: string): string[] {
     .filter((s) => s.length > 0);
 }
 
-function PresetsSection() {
+function PresetsSection({ onLoaded }: { onLoaded: () => void }) {
   const presets = usePresetsStore((s) => s.presets);
   const loading = usePresetsStore((s) => s.loading);
   const error = usePresetsStore((s) => s.error);
@@ -132,6 +132,7 @@ function PresetsSection() {
     setVerificationMode(preset.verificationMode);
     setChecksumAlgorithm(preset.checksumAlgorithm);
     loadOrganizeSettings(preset.organize);
+    onLoaded();
   }
 
   async function handleDelete(name: string) {
@@ -246,6 +247,19 @@ export function OrganizePreferences() {
   );
   const [newElementName, setNewElementName] = useState("");
 
+  // These fields keep their own text while being typed, so a loaded preset
+  // has to be copied into them -- otherwise the form shows the old values.
+  function syncFormFromStore() {
+    const loaded = useOrganizeStore.getState();
+    setPatternsText(loaded.selectiveCopy.patterns.join(", "));
+    setExcludedExtText(loaded.contentDateExcludedExtensions.join(", "));
+    setBundleEnabled(!!loaded.bundleIgnore);
+    setBundleName(loaded.bundleIgnore?.name ?? "");
+    setBundleMaxMb(
+      loaded.bundleIgnore ? (loaded.bundleIgnore.maxSizeBytes / (1024 * 1024)).toString() : "50",
+    );
+  }
+
   function commitNewElement() {
     if (newElementName.trim() === "") return;
     addElement(newElementName);
@@ -306,7 +320,7 @@ export function OrganizePreferences() {
 
   return (
     <div className="flex flex-col gap-6">
-      <PresetsSection />
+      <PresetsSection onLoaded={syncFormFromStore} />
 
       <section className="flex flex-col gap-2">
         <SectionHeading as="h3">Tổ chức</SectionHeading>

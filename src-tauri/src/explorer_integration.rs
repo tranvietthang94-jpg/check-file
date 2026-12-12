@@ -1614,7 +1614,7 @@ where
                 if value.is_empty() {
                     return Err(ExplorerRequestError::new("Explorer path cannot be empty"));
                 }
-                paths.push(PathBuf::from(value));
+                paths.push(explorer_path(value));
                 if paths.len() > MAX_EXPLORER_PATHS {
                     return Err(ExplorerRequestError::new(
                         "Explorer request cannot contain more than 100 paths",
@@ -1641,6 +1641,17 @@ where
         source_selection: None,
         destination_path: None,
     })
+}
+
+/// Explorer passes a drive root as `"D:\"`, and Windows argument parsing reads
+/// that `\"` as an escaped quote, delivering `D:"`. A quote can never be part
+/// of a Windows path, so a trailing one is that eaten backslash.
+/// (Windows only: on macOS a file name may really end in a quote.)
+fn explorer_path(value: &OsStr) -> PathBuf {
+    match value.to_str().and_then(|text| text.strip_suffix('"')) {
+        Some(root) if cfg!(windows) => PathBuf::from(format!("{root}\\")),
+        _ => PathBuf::from(value),
+    }
 }
 
 pub fn parse_explorer_activation<I>(args: I) -> ExplorerActivation
@@ -2259,6 +2270,16 @@ mod tests {
         let error = parse_explorer_request(explorer_args("set-source", &paths)).unwrap_err();
 
         assert!(error.to_string().contains("100"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drive_root_from_explorer_gets_its_backslash_back() {
+        assert_eq!(explorer_path(OsStr::new("D:\"")), PathBuf::from("D:\\"));
+        assert_eq!(
+            explorer_path(OsStr::new("D:\\DCIM")),
+            PathBuf::from("D:\\DCIM")
+        );
     }
 
     #[test]
