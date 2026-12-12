@@ -121,6 +121,8 @@ function PresetsSection({ onLoaded }: { onLoaded: () => void }) {
         },
       });
       setNewName("");
+    } catch {
+      // The presets store already shows why the save was refused.
     } finally {
       setBusy(false);
     }

@@ -538,10 +538,17 @@ fn hash_key(algorithm: ChecksumAlgorithm) -> &'static str {
 }
 
 fn csv_cell(value: &str) -> String {
+    // A file or folder name starting with one of these would run as a
+    // formula when the report is opened in Excel; a leading ' makes it text.
+    let value = if value.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{value}")
+    } else {
+        value.to_string()
+    };
     if value.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", value.replace('"', "\"\""))
     } else {
-        value.to_string()
+        value
     }
 }
 
@@ -1281,6 +1288,12 @@ mod tests {
         assert!(csv.contains("C0001.MP4"));
         assert!(csv.contains("Verified"));
         assert!(csv.contains("xxhash64"));
+    }
+
+    #[test]
+    fn csv_does_not_let_a_file_name_run_as_a_formula() {
+        assert_eq!(csv_cell("=HYPERLINK(\"x\")"), "\"'=HYPERLINK(\"\"x\"\")\"");
+        assert_eq!(csv_cell("C0001.MP4"), "C0001.MP4");
     }
 
     #[test]

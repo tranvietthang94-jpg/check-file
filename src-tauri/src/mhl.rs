@@ -113,7 +113,7 @@ pub fn render_mhl(
                 writer
                     .create_element("hash")
                     .write_inner_content(|writer| {
-                        write_text_element(writer, "file", &entry.relative_path)?;
+                        write_text_element(writer, "file", &portable_path(&entry.relative_path))?;
                         write_text_element(writer, "size", &entry.size.to_string())?;
                         write_text_element(
                             writer,
@@ -142,6 +142,16 @@ pub fn render_mhl(
     let bytes = writer.into_inner().into_inner();
     let body = String::from_utf8(bytes).expect("quick-xml always writes valid UTF-8");
     format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{body}\n")
+}
+
+/// MHL paths use `/`, so a manifest written on Windows still verifies on
+/// macOS. Only Windows rewrites: elsewhere `\` is a legal file-name character.
+fn portable_path(relative_path: &str) -> String {
+    if cfg!(windows) {
+        relative_path.replace('\\', "/")
+    } else {
+        relative_path.to_string()
+    }
 }
 
 /// OffShoot's "Also create an MHL for each file" -- one small single-entry
@@ -324,9 +334,11 @@ pub fn parse_mhl(xml: &str) -> quick_xml::Result<Vec<ParsedMhlEntry>> {
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 if name == "hash" {
                     in_hash = false;
-                    if let (Some(relative_path), Some(size), Some(modified)) =
-                        (file.take(), size.take(), modified.take())
-                    {
+                    // The date is optional in other tools' MHLs. Without it the
+                    // entry is still verified by size and hash; the epoch only
+                    // stops its checksum being reused for a "unchanged" file.
+                    let modified = modified.take().unwrap_or(SystemTime::UNIX_EPOCH);
+                    if let (Some(relative_path), Some(size)) = (file.take(), size.take()) {
                         entries.push(ParsedMhlEntry {
                             relative_path,
                             size,
@@ -1049,6 +1061,28 @@ mod tests {
     }
 
     #[test]
+    fn parse_mhl_keeps_an_entry_that_has_no_modification_date() {
+        let xml = "<hashlist><hash><file>clip.mov</file><size>7</size>\
+                   <md5>abc</md5></hash></hashlist>";
+
+        let parsed = parse_mhl(xml).unwrap();
+
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].relative_path, "clip.mov");
+        assert_eq!(parsed[0].checksum.as_deref(), Some("abc"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rendered_mhl_uses_forward_slashes() {
+        let mut entry = sample_entry();
+        entry.relative_path = "CLIP\\C0001.MP4".to_string();
+        let xml = render_mhl(&[entry], SystemTime::UNIX_EPOCH, SystemTime::UNIX_EPOCH);
+
+        assert_eq!(parse_mhl(&xml).unwrap()[0].relative_path, "CLIP/C0001.MP4");
+    }
+
+    #[test]
     fn parse_mhl_round_trips_escaped_special_characters() {
         let mut entry = sample_entry();
         entry.relative_path = "A & B <clip>.MP4".to_string();
@@ -1333,6 +1367,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "writes to a real F: drive that only exists on the maintainer's machine"]
     fn real_repair_smoke_uses_auto_save_source_and_restores_a_corrupt_copy() {
         let source_root = PathBuf::from(r"F:\Adobe Premiere Pro Auto-Save");
         let source_name = "AD--9d8890ef-c5ad-f899-d794-64788ed9c875-2026-05-29_14-11-38.prproj";

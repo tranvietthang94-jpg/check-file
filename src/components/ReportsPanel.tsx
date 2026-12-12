@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { useTransferLogStore } from "../state/transferLogStore";
 import { generateReport } from "../lib/tauri";
@@ -27,6 +27,12 @@ function readAsDataUrl(file: File): Promise<string> {
 
 export function ReportsPanel() {
   const logs = useTransferLogStore((s) => s.logs);
+  const refreshLogs = useTransferLogStore((s) => s.refresh);
+  // The log list is otherwise only loaded by the Log panel or after a
+  // transfer, so a freshly started app would show no past transfers here.
+  useEffect(() => {
+    refreshLogs();
+  }, [refreshLogs]);
 
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [title, setTitle] = useState("");

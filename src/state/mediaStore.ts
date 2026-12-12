@@ -32,8 +32,10 @@ export const useMediaStore = create<MediaState>((set) => ({
   startScan: (scanId, folder) =>
     set((state) => {
       const existing = state.scans[scanId] ?? emptyScan(scanId);
+      // Only the open scan is ever shown, and each entry carries a thumbnail,
+      // so earlier scans are dropped instead of piling up for the session.
       return {
-        scans: { ...state.scans, [scanId]: { ...existing, folder } },
+        scans: { [scanId]: { ...existing, folder } },
         activeScanId: scanId,
       };
     }),
@@ -60,5 +62,9 @@ export const useMediaStore = create<MediaState>((set) => ({
       };
     }),
 
-  setActiveScan: (scanId) => set({ activeScanId: scanId }),
+  setActiveScan: (scanId) =>
+    set((state) => ({
+      activeScanId: scanId,
+      scans: scanId && state.scans[scanId] ? { [scanId]: state.scans[scanId] } : {},
+    })),
 }));

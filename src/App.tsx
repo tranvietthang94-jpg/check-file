@@ -138,7 +138,6 @@ function App() {
 
   const verificationMode = useSettingsStore((s) => s.verificationMode);
   const checksumAlgorithm = useSettingsStore((s) => s.checksumAlgorithm);
-  const desktopNotifications = useSettingsStore((s) => s.desktopNotifications);
   const moveSameVolume = useSettingsStore((s) => s.moveSameVolume);
   const legacyChecksumEnabled = useSettingsStore((s) => s.legacyChecksumEnabled);
   const legacyChecksumAlgorithm = useSettingsStore((s) => s.legacyChecksumAlgorithm);
@@ -308,6 +307,9 @@ function App() {
     autoSourced.current = { pattern: autoSourcePattern, ids };
   }, [addSource, autoSourceEnabled, autoSourcePattern, disks]);
 
+  // Settings are read at event time, not captured: re-registering all eight
+  // listeners on a settings change left a gap where an event could be missed
+  // or handled twice.
   useEffect(() => {
     function handleGroupJobAdded(payload: GroupJobAddedEventPayload) {
       addJobToGroup(payload.groupId, payload.jobId);
@@ -320,8 +322,8 @@ function App() {
         sourcePath: payload.source,
         selectedPaths: payload.selectedPaths,
         destinationPath: payload.destination,
-        verificationMode,
-        checksumAlgorithm,
+        verificationMode: useSettingsStore.getState().verificationMode,
+        checksumAlgorithm: useSettingsStore.getState().checksumAlgorithm,
         status: "queued",
         currentFile: "",
         bytesCopied: 0,
@@ -359,7 +361,7 @@ function App() {
       // case this call ever races the write.
       refreshTransferLogs();
 
-      if (desktopNotifications) {
+      if (useSettingsStore.getState().desktopNotifications) {
         const job = useTransfersStore.getState().jobs[payload.jobId];
         const label = job ? `${job.sourceLabel} → ${job.destinationLabel}` : payload.jobId;
         if (payload.failedFiles.length > 0) {
@@ -383,7 +385,7 @@ function App() {
 
     function handleCopyCancelled(payload: Parameters<typeof applyCancelled>[0]) {
       applyCancelled(payload);
-      if (desktopNotifications) {
+      if (useSettingsStore.getState().desktopNotifications) {
         const job = useTransfersStore.getState().jobs[payload.jobId];
         const label = job ? `${job.sourceLabel} → ${job.destinationLabel}` : payload.jobId;
         notifyTransfer("Đã hủy lượt truyền", label);
@@ -414,10 +416,7 @@ function App() {
     addJobToGroup,
     addMediaEntry,
     completeMediaScan,
-    verificationMode,
-    checksumAlgorithm,
     refreshTransferLogs,
-    desktopNotifications,
   ]);
 
   useEffect(() => {

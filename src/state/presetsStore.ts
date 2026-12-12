@@ -27,7 +27,12 @@ export const usePresetsStore = create<PresetsState>((set, get) => ({
   },
 
   save: async (preset) => {
-    await savePreset(preset);
+    try {
+      await savePreset(preset);
+    } catch (err) {
+      set({ error: String(err) });
+      throw err;
+    }
     await get().refresh();
   },
 

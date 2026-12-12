@@ -13,7 +13,10 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::source_selection::SourceSelection;
 
 const MAX_EXPLORER_PATHS: usize = 100;
-const COPY_AGGREGATION_WINDOW: Duration = Duration::from_millis(250);
+// Explorer starts one process per selected item, and each has to boot and
+// hand off to the running app. On a cold start those arrive well over a
+// quarter second apart, which used to drop all but the last item.
+const COPY_AGGREGATION_WINDOW: Duration = Duration::from_secs(2);
 pub const EXPLORER_REQUEST_EVENT: &str = "explorer://request";
 pub const EXPLORER_ERROR_EVENT: &str = "explorer://error";
 
@@ -2213,7 +2216,7 @@ mod tests {
 
         let first = state.merge_at(first, started);
         let combined = state.merge_at(second, started + std::time::Duration::from_millis(50));
-        let reset = state.merge_at(later, started + std::time::Duration::from_secs(1));
+        let reset = state.merge_at(later, started + std::time::Duration::from_secs(5));
 
         assert_eq!(first.paths, vec![first_path.clone()]);
         assert_eq!(combined.paths, vec![first_path, second_path.clone()]);
