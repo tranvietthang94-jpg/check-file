@@ -1,0 +1,45 @@
+name: Tests
+
+# Branch pushes only: tag pushes are handled by build.yml, which builds the
+# installers. This workflow never builds installers or touches a release.
+on:
+  push:
+    branches: ['**']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      # Also produces ../dist, which the Tauri crate needs at compile time.
+      - name: Typecheck and build frontend
+        run: npm run build
+
+      # tauri-build refuses to compile without the externalBin sidecars.
+      # Same source and version as build.yml.
+      - name: Fetch ffmpeg/ffprobe sidecar binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p src-tauri/binaries
+          base="https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1"
+          curl -sL --fail -o src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe "${base}/ffmpeg-win32-x64"
+          curl -sL --fail -o src-tauri/binaries/ffprobe-x86_64-pc-windows-msvc.exe "${base}/ffprobe-win32-x64"
+
+      - name: Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib -- --skip real_repair_smoke
