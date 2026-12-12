@@ -2275,10 +2275,11 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn drive_root_from_explorer_gets_its_backslash_back() {
-        assert_eq!(explorer_path(OsStr::new("D:\"")), PathBuf::from("D:\\"));
+        use std::ffi::OsStr;
+        assert_eq!(super::explorer_path(OsStr::new("D:\"")), Path::new("D:\\"));
         assert_eq!(
-            explorer_path(OsStr::new("D:\\DCIM")),
-            PathBuf::from("D:\\DCIM")
+            super::explorer_path(OsStr::new("D:\\DCIM")),
+            Path::new("D:\\DCIM")
         );
     }
 
