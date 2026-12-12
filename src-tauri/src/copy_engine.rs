@@ -467,7 +467,13 @@ impl<'a> ProgressTracker<'a> {
     }
 }
 
-pub(crate) fn scan_source(source: &Path) -> std::io::Result<Vec<FileEntry>> {
+/// Folders the walk could not read are pushed to `unreadable` instead of
+/// being dropped, so the job reports them as failures rather than finishing
+/// "clean" with footage missing.
+pub(crate) fn scan_source(
+    source: &Path,
+    unreadable: &mut Vec<FailedFile>,
+) -> std::io::Result<Vec<FileEntry>> {
     crate::path_safety::revalidate_source(source, source)?;
     if !source.exists() {
         return Err(std::io::Error::new(
@@ -487,7 +493,26 @@ pub(crate) fn scan_source(source: &Path) -> std::io::Result<Vec<FileEntry>> {
     }
 
     let mut entries = Vec::new();
-    for entry in WalkDir::new(source).into_iter().filter_map(|e| e.ok()) {
+    // OS housekeeping folders (e.g. `System Volume Information`) are never
+    // copied and are routinely access-denied, so they are not descended into.
+    let walker = WalkDir::new(source).into_iter().filter_entry(|e| {
+        e.depth() == 0
+            || !organize::is_os_junk_file(e.path().strip_prefix(source).unwrap_or(e.path()))
+    });
+    for entry in walker {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                unreadable.push(FailedFile {
+                    path: err
+                        .path()
+                        .map(|p| p.strip_prefix(source).unwrap_or(p).display().to_string())
+                        .unwrap_or_else(|| source.display().to_string()),
+                    message: format!("could not read source folder: {err}"),
+                });
+                continue;
+            }
+        };
         if entry.file_type().is_file() {
             let absolute = entry.path().to_path_buf();
             crate::path_safety::revalidate_source(source, &absolute)?;
@@ -994,7 +1019,11 @@ fn run_copy_core_inner(
                 &destination.display().to_string(),
             ))
             .is_some_and(|(a, b)| a == b);
-    let mut entries = match selection.map_or_else(|| scan_source(source), scan_source_selection) {
+    let mut scan_failures = Vec::new();
+    let mut entries = match selection.map_or_else(
+        || scan_source(source, &mut scan_failures),
+        scan_source_selection,
+    ) {
         Ok(e) => e,
         Err(err) => {
             return CopyOutcome {
@@ -1077,10 +1106,11 @@ fn run_copy_core_inner(
         .collect();
 
     let compute_hash = verification_mode != VerificationMode::Transfer;
-    // Deleting the only copy of a source file is never worth the speed of
-    // Transfer mode's size-only check -- Move only ever acts on a file once
-    // it's been through an actual hash comparison.
-    let can_move = move_after_transfer && compute_hash;
+    // Move deletes the source, so it only runs when the destination has been
+    // read back and compared (Source & Destination). Source mode hashes the
+    // source alone and would delete it without ever checking what was written.
+    let can_move =
+        move_after_transfer && verification_mode == VerificationMode::SourceAndDestination;
     // MHL Awareness: if the source already carries an MHL (e.g. from a camera
     // system or a prior offload) recording a matching size/mtime for this
     // exact checksum algorithm, its checksum can stand in for hashing the
@@ -1094,7 +1124,7 @@ fn run_copy_core_inner(
     };
     let mut tracker = ProgressTracker::new(sink, job_id.clone(), total_bytes, total_files);
     let mut buffer = vec![0u8; CHUNK_SIZE];
-    let mut failed_files = Vec::new();
+    let mut failed_files = scan_failures;
     let mut verified_files = Vec::new();
     let mut skipped_files = Vec::new();
     let mut renamed_files = Vec::new();
@@ -1102,6 +1132,9 @@ fn run_copy_core_inner(
     let mut deleted_source_files = Vec::new();
     let mut move_delete_failed = Vec::new();
     let mut cancelled = false;
+    // Destination-relative names this job has already used (lowercased:
+    // Windows and default macOS volumes are case-insensitive).
+    let mut produced: HashSet<String> = HashSet::new();
 
     for (index, entry) in entries.iter().enumerate() {
         if cancel_flag.load(Ordering::SeqCst) {
@@ -1133,7 +1166,14 @@ fn run_copy_core_inner(
             reel,
             camera,
         };
-        let organized_relative = organize::build_destination_path(&entry.relative, &ctx, organize);
+        // Two source files can render to one name (Flatten, or a template
+        // without a counter). Without this, Duplicate Detection would take the
+        // first one -- just written by this very job -- for "already offloaded"
+        // and silently skip the second.
+        let organized_relative = dedup::claim_unique_name(
+            organize::build_destination_path(&entry.relative, &ctx, organize),
+            &mut produced,
+        );
 
         let mut dest_path =
             match crate::path_safety::safe_destination(destination, &organized_relative) {
@@ -1252,8 +1292,7 @@ fn run_copy_core_inner(
                         }
                         _ => {
                             let new_path = dedup::next_available_name(&dest_path);
-                            copy_display = entry
-                                .relative
+                            copy_display = organized_relative
                                 .parent()
                                 .unwrap_or_else(|| Path::new(""))
                                 .join(new_path.file_name().unwrap_or_default())
@@ -1276,8 +1315,7 @@ fn run_copy_core_inner(
                 }
             }
             Ok(DuplicateAction::Rename(new_path)) => {
-                copy_display = entry
-                    .relative
+                copy_display = organized_relative
                     .parent()
                     .unwrap_or_else(|| Path::new(""))
                     .join(new_path.file_name().unwrap_or_default())
@@ -1297,6 +1335,11 @@ fn run_copy_core_inner(
                 continue;
             }
         }
+
+        // A Duplicate Detection rename also takes a name later files must avoid.
+        produced.insert(dedup::name_key(
+            &organized_relative.with_file_name(dest_path.file_name().unwrap_or_default()),
+        ));
 
         let known_hash = mhl::reusable_checksum(
             &source_mhl_index,
@@ -1940,6 +1983,139 @@ mod tests {
     }
 
     #[test]
+    fn move_keeps_the_source_when_the_destination_was_not_read_back() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let source_file = src_dir.path().join("clip.mov");
+        fs::write(&source_file, b"footage").unwrap();
+
+        let outcome = run_copy_core(
+            &NoopSink,
+            "move-source-mode".to_string(),
+            src_dir.path(),
+            dst_dir.path(),
+            &AtomicBool::new(false),
+            crate::copy_engine::CopyOptions::new(
+                VerificationMode::Source,
+                ChecksumAlgorithm::Xxh64,
+                "CARD",
+                &OrganizeSettings::default(),
+                true,
+                false,
+                None,
+            ),
+        );
+
+        assert!(outcome.failed_files.is_empty());
+        assert!(dst_dir.path().join("clip.mov").exists());
+        assert!(source_file.exists(), "Source mode never checked the copy");
+        assert!(outcome.deleted_source_files.is_empty());
+    }
+
+    #[test]
+    fn same_named_files_in_one_job_are_both_copied_when_flattened() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        // Same name, same size, written within the mtime tolerance.
+        fs::create_dir_all(src_dir.path().join("a")).unwrap();
+        fs::create_dir_all(src_dir.path().join("b")).unwrap();
+        fs::write(src_dir.path().join("a").join("clip.mov"), b"AAAA").unwrap();
+        fs::write(src_dir.path().join("b").join("clip.mov"), b"BBBB").unwrap();
+        let organize = OrganizeSettings {
+            flatten: true,
+            ..OrganizeSettings::default()
+        };
+
+        let outcome = run_copy_core(
+            &NoopSink,
+            "flatten-collision".to_string(),
+            src_dir.path(),
+            dst_dir.path(),
+            &AtomicBool::new(false),
+            crate::copy_engine::CopyOptions::new(
+                VerificationMode::SourceAndDestination,
+                ChecksumAlgorithm::Xxh64,
+                "CARD",
+                &organize,
+                false,
+                false,
+                None,
+            ),
+        );
+
+        assert!(outcome.failed_files.is_empty());
+        assert!(outcome.skipped_files.is_empty(), "nothing may be skipped");
+        assert_eq!(outcome.files_copied, 2);
+        let mut copied = vec![
+            fs::read(dst_dir.path().join("clip.mov")).unwrap(),
+            fs::read(dst_dir.path().join("clip 2.mov")).unwrap(),
+        ];
+        copied.sort();
+        assert_eq!(copied, vec![b"AAAA".to_vec(), b"BBBB".to_vec()]);
+        assert!(outcome.missing_files.is_empty());
+    }
+
+    #[test]
+    fn renamed_file_is_recorded_in_its_organized_folder() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(src_dir.path().join("DCIM")).unwrap();
+        fs::write(src_dir.path().join("DCIM").join("clip.mov"), b"new footage").unwrap();
+        // A different file already sits at the flattened destination name.
+        fs::write(dst_dir.path().join("clip.mov"), b"old").unwrap();
+        let organize = OrganizeSettings {
+            flatten: true,
+            ..OrganizeSettings::default()
+        };
+
+        let outcome = run_copy_core(
+            &NoopSink,
+            "flatten-rename".to_string(),
+            src_dir.path(),
+            dst_dir.path(),
+            &AtomicBool::new(false),
+            crate::copy_engine::CopyOptions::new(
+                VerificationMode::SourceAndDestination,
+                ChecksumAlgorithm::Xxh64,
+                "CARD",
+                &organize,
+                false,
+                false,
+                None,
+            ),
+        );
+
+        assert!(outcome.failed_files.is_empty());
+        assert_eq!(outcome.mhl_entries[0].relative_path, "clip 2.mov");
+        assert_eq!(outcome.renamed_files[0].renamed_to, "clip 2.mov");
+        assert!(outcome.missing_files.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_source_folder_is_reported_not_dropped() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("clip.mov"), b"footage").unwrap();
+        fs::write(dir.path().join("ok.mov"), b"footage").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        // root ignores permission bits, so there is nothing to observe there
+        let enforced = fs::read_dir(&locked).is_err();
+
+        let mut unreadable = Vec::new();
+        let entries = scan_source(dir.path(), &mut unreadable).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+        if enforced {
+            assert_eq!(entries.len(), 1);
+            assert_eq!(unreadable.len(), 1);
+            assert!(unreadable[0].path.contains("locked"));
+        }
+    }
+
+    #[test]
     fn source_scan_ignores_symlinks() {
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
@@ -1959,7 +2135,7 @@ mod tests {
         )
         .unwrap();
 
-        let entries = scan_source(dir.path()).unwrap();
+        let entries = scan_source(dir.path(), &mut Vec::new()).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].relative, Path::new("inside.mov"));
     }

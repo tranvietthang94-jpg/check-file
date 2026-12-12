@@ -430,8 +430,8 @@ export function EndpointList({
                 {disk?.isRemovable && (
                   <button
                     type="button"
-                    disabled={ejecting[disk.id]}
-                    title={ejecting[disk.id] ? "Đang tháo…" : "Tháo"}
+                    disabled={ejecting[disk.id] || diskIsBusy(disk)}
+                    title={ejecting[disk.id] ? "Đang tháo…" : diskIsBusy(disk) ? "Ổ đang được sao chép" : "Tháo"}
                     onClick={() => handleEject(disk)}
                     className="absolute -right-1.5 -top-1.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-green-500 text-neutral-950 disabled:opacity-40"
                   >

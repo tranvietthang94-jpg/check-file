@@ -45,9 +45,9 @@ export function AddTransfersBar({
   // Move only makes unambiguous sense with exactly one Destination (more,
   // and every destination reads the same source independently, so there's
   // no single point where deleting it wouldn't race another read), and
-  // requires an actual hash comparison -- Transfer mode's size-only check
+  // requires the destination to be read back and compared -- anything less
   // isn't proof enough to delete the only remaining copy of a file.
-  const moveEligible = destinations.length === 1 && verificationMode !== "transfer";
+  const moveEligible = destinations.length === 1 && verificationMode === "sourceAndDestination";
 
   return (
     <div data-testid="add-transfers-bar" className="fixed inset-x-0 bottom-0 z-40 flex items-center justify-between gap-4 border-t border-neutral-800 bg-neutral-900/95 px-6 py-3 backdrop-blur">
@@ -113,7 +113,7 @@ export function AddTransfersBar({
           title={
             moveEligible
               ? "Xóa từng nguồn sau khi bản sao được xác nhận an toàn"
-              : "Chỉ khả dụng khi có đúng 1 Đích và chế độ xác minh là Nguồn/Nguồn & Đích"
+              : "Chỉ khả dụng khi có đúng 1 Đích và chế độ xác minh là Nguồn & Đích"
           }
         />
       </div>

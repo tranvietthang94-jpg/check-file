@@ -64,9 +64,9 @@ mod imp {
     }
 
     /// Locks, dismounts, then ejects the volume at `mount_point` (e.g.
-    /// `"G:\\"`). Locking and dismounting are best-effort -- some drivers
-    /// refuse them but still honor the eject IOCTL, so their failure alone
-    /// doesn't abort the call; only a failed eject is reported as an error.
+    /// `"G:\\"`). A refused lock means something still has files open on
+    /// the volume: dismounting anyway would cut those writes off, so the
+    /// call stops there and reports the volume as in use.
     pub fn eject(mount_point: &str) -> io::Result<()> {
         let wide_path = wide(&windows_device_path(mount_point));
 
@@ -85,7 +85,7 @@ mod imp {
             }
 
             let mut bytes_returned: u32 = 0;
-            DeviceIoControl(
+            let locked = DeviceIoControl(
                 handle,
                 FSCTL_LOCK_VOLUME,
                 ptr::null_mut(),
@@ -95,6 +95,14 @@ mod imp {
                 &mut bytes_returned,
                 ptr::null_mut(),
             );
+            if locked == 0 {
+                let err = io::Error::last_os_error();
+                CloseHandle(handle);
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("volume is in use, not ejected: {err}"),
+                ));
+            }
             DeviceIoControl(
                 handle,
                 FSCTL_DISMOUNT_VOLUME,

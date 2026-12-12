@@ -123,8 +123,9 @@ pub fn run_fanout_core(
         }
     }
 
+    let mut scan_failures = Vec::new();
     let scanned = match selection.map_or_else(
-        || copy_engine::scan_source(source),
+        || copy_engine::scan_source(source, &mut scan_failures),
         copy_engine::scan_source_selection,
     ) {
         Ok(entries) => entries,
@@ -135,6 +136,10 @@ pub fn run_fanout_core(
                 .collect();
         }
     };
+
+    for lane in lanes.iter_mut() {
+        lane.failed_files.extend(scan_failures.iter().cloned());
+    }
 
     let organize = &options.organize;
     let mut entries = scanned;
@@ -208,6 +213,9 @@ pub fn run_fanout_core(
         .filter(|path| !path.as_os_str().is_empty())
         .collect();
 
+    // See `dedup::claim_unique_name`: names this job has already used.
+    let mut produced: std::collections::HashSet<String> = std::collections::HashSet::new();
+
     for (file_index, entry) in entries.iter().enumerate() {
         if lanes.iter().all(|lane| lane.cancelled || lane.blocked) {
             break;
@@ -236,7 +244,10 @@ pub fn run_fanout_core(
             reel,
             camera,
         };
-        let organized_relative = organize::build_destination_path(&entry.relative, &ctx, organize);
+        let organized_relative = dedup::claim_unique_name(
+            organize::build_destination_path(&entry.relative, &ctx, organize),
+            &mut produced,
+        );
         let relative_display = organized_relative.display().to_string();
         let mut dest_paths: Vec<Option<PathBuf>> = Vec::with_capacity(lanes.len());
 
@@ -302,6 +313,7 @@ pub fn run_fanout_core(
                         .join(new_path.file_name().unwrap_or_default())
                         .display()
                         .to_string();
+                    produced.insert(dedup::name_key(Path::new(&renamed_to)));
                     lane.renamed_files.push(RenamedFile {
                         original_path: relative_display.clone(),
                         renamed_to,
@@ -398,6 +410,12 @@ pub fn run_fanout_core(
                 let source_hash = shared.source_hash.clone().or(known_hash);
                 for (index, staging) in &stagings {
                     let dest_path = dest_paths[*index].as_ref().unwrap().clone();
+                    // Duplicate Detection may have renamed this lane's copy:
+                    // everything recorded below must use the name on disk.
+                    let relative_display = organized_relative
+                        .with_file_name(dest_path.file_name().unwrap_or_default())
+                        .display()
+                        .to_string();
                     let verified_ok = verify_lane(
                         &mut lanes[*index],
                         staging,
@@ -655,5 +673,47 @@ mod tests {
             outcomes[0].verified_files[0].checksum,
             outcomes[1].verified_files[0].checksum
         );
+    }
+
+    #[test]
+    fn a_renamed_copy_is_recorded_under_its_new_name_in_that_lane_only() {
+        let source = tempfile::tempdir().unwrap();
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        fs::write(source.path().join("clip.mov"), b"card B footage").unwrap();
+        // `left` already holds a different file of the same name.
+        fs::write(left.path().join("clip.mov"), b"card A").unwrap();
+        let lanes = vec![
+            FanoutLane {
+                job_id: "left".to_string(),
+                destination: left.path().to_path_buf(),
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+            },
+            FanoutLane {
+                job_id: "right".to_string(),
+                destination: right.path().to_path_buf(),
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+            },
+        ];
+        let options = TransferOptions {
+            verification_mode: copy_engine::VerificationMode::SourceAndDestination,
+            checksum_algorithm: ChecksumAlgorithm::Xxh64,
+            source_name: "B-Cam".to_string(),
+            organize: organize::OrganizeSettings::default(),
+            move_after_transfer: false,
+            move_same_volume: false,
+            legacy_checksum_algorithm: None,
+            save_log_to_destination: false,
+            create_per_file_mhl: false,
+        };
+        let noop = Noop;
+        let sinks: [&dyn ProgressSink; 2] = [&noop, &noop];
+        let outcomes = run_fanout_core(&sinks, &lanes, source.path(), None, &options);
+
+        assert_eq!(fs::read(left.path().join("clip.mov")).unwrap(), b"card A");
+        assert_eq!(outcomes[0].mhl_entries[0].relative_path, "clip 2.mov");
+        assert_eq!(outcomes[0].verified_files[0].path, "clip 2.mov");
+        assert!(outcomes[0].missing_files.is_empty());
+        assert_eq!(outcomes[1].mhl_entries[0].relative_path, "clip.mov");
     }
 }

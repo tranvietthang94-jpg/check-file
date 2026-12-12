@@ -45,7 +45,7 @@ interface DisksPanelProps {
   onCollapse?: () => void;
 }
 
-function isDiskBusy(disk: DiskInfo, jobs: TransferJob[]): boolean {
+export function isDiskBusy(disk: DiskInfo, jobs: TransferJob[]): boolean {
   return jobs.some(
     (job) =>
       (job.status === "queued" || job.status === "copying") &&

@@ -28,7 +28,7 @@ import { useMediaStore } from "./state/mediaStore";
 import { useOrganizeStore } from "./state/organizeStore";
 import { useTransferLogStore } from "./state/transferLogStore";
 import { useExplorerActionStore } from "./state/explorerActionStore";
-import { DisksPanel } from "./components/DisksPanel";
+import { DisksPanel, isDiskBusy } from "./components/DisksPanel";
 import { ElementsReviewPanel } from "./components/ElementsReviewPanel";
 import { EndpointList } from "./components/EndpointList";
 import { TransfersPanel } from "./components/TransfersPanel";
@@ -436,14 +436,16 @@ function App() {
         return normalizedSource === mount || normalizedSource.startsWith(`${mount}/`);
       });
       if (!disk) continue;
+      // Another group may still be reading or writing this disk; the effect
+      // runs again when its jobs change.
+      if (isDiskBusy(disk, Object.values(jobs))) continue;
       autoEjectedGroups.current.add(group.id);
       const testEject = (window as Window & { __OFFLOADKIT_TEST_EJECT__?: (mount: string) => void })
         .__OFFLOADKIT_TEST_EJECT__;
       const eject = testEject ? Promise.resolve(testEject(disk.mountPoint)) : ejectDisk(disk.mountPoint);
-      eject.catch((error) => {
-        autoEjectedGroups.current.delete(group.id);
-        console.error(error);
-      });
+      // One attempt only: retrying on every later change could hit a
+      // different card mounted at the same letter.
+      eject.catch((error) => console.error(error));
     }
   }, [autoEjectEnabled, disks, groups, jobs]);
 
