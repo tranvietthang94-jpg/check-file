@@ -190,7 +190,7 @@ fn reject_links_below(root: &Path) -> io::Result<()> {
     for entry in WalkDir::new(root).follow_links(false) {
         let entry = entry.map_err(|error| io::Error::other(error.to_string()))?;
         let metadata = fs::symlink_metadata(entry.path())?;
-        if metadata.file_type().is_symlink() || is_windows_reparse_point(&metadata) {
+        if metadata.file_type().is_symlink() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
@@ -206,7 +206,7 @@ fn reject_links_below(root: &Path) -> io::Result<()> {
 fn reject_linked_ancestors(path: &Path) -> io::Result<()> {
     for ancestor in path.ancestors() {
         let metadata = fs::symlink_metadata(ancestor)?;
-        if metadata.file_type().is_symlink() || is_windows_reparse_point(&metadata) {
+        if metadata.file_type().is_symlink() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
@@ -252,13 +252,3 @@ fn component_key(value: &std::ffi::OsStr) -> String {
     value.to_string_lossy().into_owned()
 }
 
-#[cfg(windows)]
-fn is_windows_reparse_point(metadata: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    metadata.file_attributes() & 0x400 != 0
-}
-
-#[cfg(not(windows))]
-fn is_windows_reparse_point(_metadata: &fs::Metadata) -> bool {
-    false
-}

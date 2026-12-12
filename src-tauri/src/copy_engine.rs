@@ -566,7 +566,7 @@ pub(crate) fn scan_source_selection(
             let entry = entry.map_err(|error| std::io::Error::other(error.to_string()))?;
             crate::path_safety::revalidate_source(selection.common_root(), entry.path())?;
             let metadata = fs::symlink_metadata(entry.path())?;
-            if metadata.file_type().is_symlink() || is_windows_reparse_point(&metadata) {
+            if metadata.file_type().is_symlink() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!(
@@ -610,7 +610,7 @@ fn mirror_selected_directories(
             let entry = entry.map_err(|error| std::io::Error::other(error.to_string()))?;
             crate::path_safety::revalidate_source(selection.common_root(), entry.path())?;
             let metadata = fs::symlink_metadata(entry.path())?;
-            if metadata.file_type().is_symlink() || is_windows_reparse_point(&metadata) {
+            if metadata.file_type().is_symlink() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!(
@@ -643,16 +643,6 @@ fn mirror_selected_directories(
     Ok(())
 }
 
-#[cfg(windows)]
-fn is_windows_reparse_point(metadata: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    metadata.file_attributes() & 0x400 != 0
-}
-
-#[cfg(not(windows))]
-fn is_windows_reparse_point(_metadata: &fs::Metadata) -> bool {
-    false
-}
 
 fn paths_overlap(left: &Path, right: &Path) -> bool {
     left == right || left.starts_with(right) || right.starts_with(left)

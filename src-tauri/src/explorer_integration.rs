@@ -1826,7 +1826,7 @@ fn reject_filesystem_links(path: &Path) -> Result<(), ExplorerRequestError> {
                 component_path.display()
             ))
         })?;
-        if metadata.file_type().is_symlink() || is_windows_reparse_point(&metadata) {
+        if metadata.file_type().is_symlink() {
             return Err(ExplorerRequestError::new(format!(
                 "Filesystem link or reparse point is not allowed: {}",
                 component_path.display()
@@ -1836,16 +1836,6 @@ fn reject_filesystem_links(path: &Path) -> Result<(), ExplorerRequestError> {
     Ok(())
 }
 
-#[cfg(windows)]
-fn is_windows_reparse_point(metadata: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    metadata.file_attributes() & 0x400 != 0
-}
-
-#[cfg(not(windows))]
-fn is_windows_reparse_point(_metadata: &fs::Metadata) -> bool {
-    false
-}
 
 #[cfg(test)]
 #[derive(Default)]
