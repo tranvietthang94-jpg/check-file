@@ -108,7 +108,7 @@ export function TransfersPreferences() {
         </div>
 
         <label className="flex flex-col gap-1 text-xs">
-          <span className="text-[10px] uppercase tracking-wide text-neutral-500">
+          <span className="text-[11px] uppercase tracking-wide text-neutral-500">
             Thuật toán mã băm
           </span>
           <select

@@ -417,7 +417,7 @@ export function EndpointList({
                 <span data-testid="destination-insertion-after" className="absolute -bottom-1 left-1 right-1 h-0.5 bg-blue-500" />
               )}
               {onReorder && (
-                <span className="absolute left-2 top-2 text-[10px] text-neutral-600" aria-hidden="true">
+                <span className="absolute left-2 top-2 text-[11px] text-neutral-500" aria-hidden="true">
                   {index + 1}
                 </span>
               )}
@@ -452,7 +452,7 @@ export function EndpointList({
                     }}
                     placeholder="Nhãn…"
                     autoComplete="off"
-                    className="w-28 rounded border border-blue-600 bg-neutral-950 px-1 py-0.5 text-sm font-medium"
+                    className="w-28 rounded border border-green-500 bg-neutral-950 px-1 py-0.5 text-sm font-medium"
                   />
                 ) : (
                   <button
@@ -485,12 +485,12 @@ export function EndpointList({
                   (!disk ||
                     endpoint.path.replace(/\\/g, "/").replace(/\/+$/, "") !==
                       disk.mountPoint.replace(/\\/g, "/").replace(/\/+$/, "")) && (
-                    <span className="max-w-full truncate text-[10px] text-neutral-500" title={endpoint.path}>
+                    <span className="max-w-full truncate text-[11px] text-neutral-500" title={endpoint.path}>
                       {endpoint.path}
                     </span>
                   )}
                 {endpoint.diskId && ejectError[endpoint.diskId] && (
-                  <p className="text-[10px] text-red-400">{ejectError[endpoint.diskId]}</p>
+                  <p className="text-[11px] text-red-400">{ejectError[endpoint.diskId]}</p>
                 )}
               </div>
               <IconButton

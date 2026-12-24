@@ -25,8 +25,7 @@ export function IconButton({ tone = "neutral", icon, className, ...rest }: IconB
       type="button"
       {...rest}
       className={cn(
-        "flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-neutral-700 transition-colors hover:bg-neutral-800",
-        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/60",
+        "flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-neutral-700 transition-[color,background-color,transform] duration-150 hover:bg-neutral-800 active:scale-95",
         "disabled:pointer-events-none disabled:opacity-40",
         TONE_CLASSES[tone],
         className,

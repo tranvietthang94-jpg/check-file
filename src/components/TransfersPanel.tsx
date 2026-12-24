@@ -141,10 +141,10 @@ function JobRow({
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={Math.round(pct)}
-        className="h-1.5 w-full overflow-hidden rounded bg-neutral-800"
+        className="h-1.5 w-full overflow-hidden rounded-full bg-neutral-800"
       >
         <div
-          className={`h-full ${progressBarColor(job)} transition-all`}
+          className={`h-full rounded-full ${progressBarColor(job)} transition-[width] duration-300 ease-out`}
           style={{ width: `${pct}%` }}
         />
       </div>

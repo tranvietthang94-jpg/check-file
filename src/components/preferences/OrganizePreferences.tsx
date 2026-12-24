@@ -328,7 +328,7 @@ export function OrganizePreferences() {
         <SectionHeading as="h3">Tổ chức</SectionHeading>
 
         <div className="flex flex-col gap-1 text-xs">
-          <span className="text-[10px] uppercase tracking-wide text-neutral-500">
+          <span className="text-[11px] uppercase tracking-wide text-neutral-500">
             Mẫu đổi tên
           </span>
           <TemplateBuilder
@@ -340,7 +340,7 @@ export function OrganizePreferences() {
         </div>
 
         <div className="flex flex-col gap-1 text-xs">
-          <span className="text-[10px] uppercase tracking-wide text-neutral-500">
+          <span className="text-[11px] uppercase tracking-wide text-neutral-500">
             Mẫu thư mục
           </span>
           <TemplateBuilder
@@ -353,7 +353,7 @@ export function OrganizePreferences() {
         </div>
 
         <p
-          className="truncate rounded border border-neutral-800 bg-neutral-900 px-2 py-1 font-mono text-[10px] text-neutral-400"
+          className="truncate rounded border border-neutral-800 bg-neutral-900 px-2 py-1 font-mono text-[11px] text-neutral-400"
           title={preview}
         >
           Xem trước: {preview}
@@ -365,7 +365,7 @@ export function OrganizePreferences() {
           onChange={(e) => setForceUnderscores(e.currentTarget.checked)}
           label={
             <span>
-              <span className="text-[10px] uppercase tracking-wide text-neutral-500">
+              <span className="text-[11px] uppercase tracking-wide text-neutral-500">
                 Thay khoảng trắng bằng dấu gạch dưới
               </span>
               <span className="block text-neutral-500">
@@ -376,7 +376,7 @@ export function OrganizePreferences() {
         />
 
         <label className="flex items-center gap-2 text-xs">
-          <span className="text-[10px] uppercase tracking-wide text-neutral-500">
+          <span className="text-[11px] uppercase tracking-wide text-neutral-500">
             Số chữ số {"{Counter}"}
           </span>
           <input
@@ -390,7 +390,7 @@ export function OrganizePreferences() {
         </label>
 
         <div className="flex flex-col gap-1">
-          <span className="text-[10px] uppercase tracking-wide text-neutral-500">
+          <span className="text-[11px] uppercase tracking-wide text-neutral-500">
             Sao chép có chọn lọc
           </span>
           <div className="flex gap-3 text-xs">
@@ -422,7 +422,7 @@ export function OrganizePreferences() {
           onChange={(e) => setSkipModificationDateCheck(e.currentTarget.checked)}
           label={
             <span>
-              <span className="text-[10px] uppercase tracking-wide text-neutral-500">
+              <span className="text-[11px] uppercase tracking-wide text-neutral-500">
                 Bỏ qua kiểm tra ngày sửa đổi
               </span>
               <span className="block text-neutral-500">
@@ -439,7 +439,7 @@ export function OrganizePreferences() {
           onChange={(e) => setAutoContinueOnBrokenMedia(e.currentTarget.checked)}
           label={
             <span>
-              <span className="text-[10px] uppercase tracking-wide text-neutral-500">
+              <span className="text-[11px] uppercase tracking-wide text-neutral-500">
                 Tự động tiếp tục khi Media hỏng
               </span>
               <span className="block text-neutral-500">
@@ -458,7 +458,7 @@ export function OrganizePreferences() {
               commitBundle(e.currentTarget.checked, bundleName, bundleMaxMb);
             }}
             label={
-              <span className="text-[10px] uppercase tracking-wide text-neutral-500">
+              <span className="text-[11px] uppercase tracking-wide text-neutral-500">
                 Bỏ qua thư mục gói (bundle)
               </span>
             }
@@ -486,7 +486,7 @@ export function OrganizePreferences() {
                 }}
                 className="w-16 rounded border border-neutral-700 bg-neutral-950 px-2 py-1 text-xs"
               />
-              <span className="self-center text-[10px] text-neutral-500">MB tối đa</span>
+              <span className="self-center text-[11px] text-neutral-500">MB tối đa</span>
             </div>
           )}
         </div>
@@ -505,7 +505,7 @@ export function OrganizePreferences() {
         />
 
         <label className="flex flex-col gap-1 text-xs">
-          <span className="text-[10px] uppercase tracking-wide text-neutral-500">
+          <span className="text-[11px] uppercase tracking-wide text-neutral-500">
             {"{Content *}"} loại trừ đuôi tệp
           </span>
           <input
@@ -521,7 +521,7 @@ export function OrganizePreferences() {
         </label>
 
         <div className="flex flex-col gap-1">
-          <span className="text-[10px] uppercase tracking-wide text-neutral-500">
+          <span className="text-[11px] uppercase tracking-wide text-neutral-500">
             Thành phần (token tùy chỉnh)
           </span>
 
@@ -558,7 +558,7 @@ export function OrganizePreferences() {
               Thêm
             </Button>
           </div>
-          <p className="text-[10px] leading-relaxed text-neutral-600">
+          <p className="text-[11px] leading-relaxed text-neutral-500">
             Gõ token (vd {"{Location}"}) vào Mẫu đổi tên hoặc Mẫu thư mục ở trên để dùng nó. Giá trị
             theo từng lượt truyền được nhập ở bảng Thành phần trên màn Ổ đĩa, không phải ở đây.
           </p>
@@ -572,7 +572,7 @@ export function OrganizePreferences() {
               useDisksStore.getState().recomputeAutoLabels();
             }}
             label={
-              <span className="text-[10px] uppercase tracking-wide text-neutral-500">
+              <span className="text-[11px] uppercase tracking-wide text-neutral-500">
                 Tự động gắn nhãn nguồn mới
               </span>
             }
@@ -591,14 +591,14 @@ export function OrganizePreferences() {
                 className="rounded border border-neutral-700 bg-neutral-950 px-2 py-1 font-mono text-xs"
               />
               <p
-                className="truncate rounded border border-neutral-800 bg-neutral-900 px-2 py-1 font-mono text-[10px] text-neutral-400"
+                className="truncate rounded border border-neutral-800 bg-neutral-900 px-2 py-1 font-mono text-[11px] text-neutral-400"
                 title={autoLabelPreview}
               >
                 Xem trước: {autoLabelPreview}
               </p>
               <div className="flex items-center gap-3 text-xs">
                 <label className="flex items-center gap-2">
-                  <span className="text-[10px] uppercase tracking-wide text-neutral-500">
+                  <span className="text-[11px] uppercase tracking-wide text-neutral-500">
                     Bắt đầu từ
                   </span>
                   <input
@@ -613,7 +613,7 @@ export function OrganizePreferences() {
                   />
                 </label>
                 <label className="flex items-center gap-2">
-                  <span className="text-[10px] uppercase tracking-wide text-neutral-500">
+                  <span className="text-[11px] uppercase tracking-wide text-neutral-500">
                     Số chữ số
                   </span>
                   <input

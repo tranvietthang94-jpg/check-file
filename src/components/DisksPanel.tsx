@@ -432,7 +432,7 @@ export function DisksPanel({ onVerifyRequested, onCollapse }: DisksPanelProps) {
                     }}
                     placeholder="Nhãn…"
                     autoComplete="off"
-                    className="w-full rounded border border-blue-600 bg-neutral-950 px-1 py-0.5 text-center text-xs font-medium"
+                    className="w-full rounded border border-green-500 bg-neutral-950 px-1 py-0.5 text-center text-xs font-medium"
                   />
                 ) : (
                   <button
@@ -467,14 +467,14 @@ export function DisksPanel({ onVerifyRequested, onCollapse }: DisksPanelProps) {
                     }}
                     title="Đổi tên volume thật của ổ đĩa (khác với Nhãn chỉ dùng trong app)"
                     autoComplete="off"
-                    className="w-full rounded border border-blue-600 bg-neutral-950 px-1 py-0.5 text-center text-[10px]"
+                    className="w-full rounded border border-green-500 bg-neutral-950 px-1 py-0.5 text-center text-[11px]"
                   />
                 )}
                 {renameError[disk.id] && (
-                  <p className="text-[10px] text-red-400">{renameError[disk.id]}</p>
+                  <p className="text-[11px] text-red-400">{renameError[disk.id]}</p>
                 )}
                 {ejectError[disk.id] && (
-                  <p className="text-[10px] text-red-400">{ejectError[disk.id]}</p>
+                  <p className="text-[11px] text-red-400">{ejectError[disk.id]}</p>
                 )}
               </div>
             </Panel>

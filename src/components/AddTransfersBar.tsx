@@ -65,7 +65,7 @@ export function AddTransfersBar({
       <div className="flex flex-1 items-center justify-center gap-4">
         {mode === "cascade" && (
           <span
-            className="hidden max-w-xs truncate text-[10px] text-neutral-500 sm:block"
+            className="hidden max-w-xs truncate text-[11px] text-neutral-500 sm:block"
             title="Kéo các dòng trong danh sách Đích để sắp lại thứ tự chuỗi này"
           >
             {destinations.map((d) => endpointLabel(d, disks)).join(" → ")}

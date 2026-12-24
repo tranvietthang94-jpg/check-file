@@ -53,7 +53,7 @@ export function NetworkDriveDialog({ mode, onClose }: NetworkDriveDialogProps) {
         }}
       >
         <label className="flex flex-col gap-1">
-          <span className="text-[10px] uppercase tracking-wide text-neutral-500">Ký tự ổ đĩa</span>
+          <span className="text-[11px] uppercase tracking-wide text-neutral-500">Ký tự ổ đĩa</span>
           <input
             value={letter}
             onChange={(event) => setLetter(event.currentTarget.value)}
@@ -65,7 +65,7 @@ export function NetworkDriveDialog({ mode, onClose }: NetworkDriveDialogProps) {
         </label>
         {mode === "map" && (
           <label className="flex flex-col gap-1">
-            <span className="text-[10px] uppercase tracking-wide text-neutral-500">
+            <span className="text-[11px] uppercase tracking-wide text-neutral-500">
               Đường dẫn UNC
             </span>
             <input
@@ -77,12 +77,12 @@ export function NetworkDriveDialog({ mode, onClose }: NetworkDriveDialogProps) {
             />
           </label>
         )}
-        <p className="text-[10px] text-neutral-500">
+        <p className="text-[11px] text-neutral-500">
           {mode === "map"
             ? "Dùng tài khoản Windows hiện tại. Mật khẩu không được hỏi và không được lưu. Ổ hệ thống bị từ chối."
             : "Ngắt kết nối chỉ chạy sau khi bấm xác nhận. Ổ hệ thống bị từ chối."}
         </p>
-        {error && <p className="text-[10px] text-red-400">{error}</p>}
+        {error && <p className="text-[11px] text-red-400">{error}</p>}
         <div className="flex justify-end gap-2">
           <Button type="button" variant="ghost" onClick={onClose}>
             Hủy
