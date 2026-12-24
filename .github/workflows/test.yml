@@ -11,7 +11,19 @@ permissions:
 
 jobs:
   test:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: 'windows-latest'
+            target: 'x86_64-pc-windows-msvc'
+            ffmpeg_asset: 'win32-x64'
+          # The only place the unix-only tests and the macOS code paths run.
+          - platform: 'macos-15'
+            target: 'aarch64-apple-darwin'
+            ffmpeg_asset: 'darwin-arm64'
+
+    runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
 
@@ -30,16 +42,29 @@ jobs:
       - name: Typecheck and build frontend
         run: npm run build
 
+      # The UI is the same on every platform, so one run is enough.
+      - name: Playwright
+        if: runner.os == 'Windows'
+        run: |
+          npx playwright install chromium
+          npm run test:e2e
+
       # tauri-build refuses to compile without the externalBin sidecars.
       # Same source and version as build.yml.
       - name: Fetch ffmpeg/ffprobe sidecar binaries
         shell: bash
+        env:
+          FFMPEG_ASSET: ${{ matrix.ffmpeg_asset }}
+          RUST_TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           mkdir -p src-tauri/binaries
           base="https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1"
-          curl -sL --fail -o src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe "${base}/ffmpeg-win32-x64"
-          curl -sL --fail -o src-tauri/binaries/ffprobe-x86_64-pc-windows-msvc.exe "${base}/ffprobe-win32-x64"
+          ext=""
+          if [ "$RUST_TARGET" = "x86_64-pc-windows-msvc" ]; then ext=".exe"; fi
+          curl -sL --fail -o "src-tauri/binaries/ffmpeg-${RUST_TARGET}${ext}" "${base}/ffmpeg-${FFMPEG_ASSET}"
+          curl -sL --fail -o "src-tauri/binaries/ffprobe-${RUST_TARGET}${ext}" "${base}/ffprobe-${FFMPEG_ASSET}"
+          chmod +x "src-tauri/binaries/ffmpeg-${RUST_TARGET}${ext}" "src-tauri/binaries/ffprobe-${RUST_TARGET}${ext}"
 
       - name: Rust tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --lib -- --skip real_repair_smoke
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
