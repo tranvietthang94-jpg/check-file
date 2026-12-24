@@ -66,5 +66,14 @@ jobs:
           curl -sL --fail -o "src-tauri/binaries/ffprobe-${RUST_TARGET}${ext}" "${base}/ffprobe-${FFMPEG_ASSET}"
           chmod +x "src-tauri/binaries/ffmpeg-${RUST_TARGET}${ext}" "src-tauri/binaries/ffprobe-${RUST_TARGET}${ext}"
 
+      # macOS temp dirs live under /var, a symlink to /private/var, and the
+      # app refuses paths that pass through a link -- so the tests get a
+      # temp dir with no link above it (build.yml does the same).
       - name: Rust tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            export TMPDIR="$RUNNER_TEMP/offloadkit-tmp"
+            mkdir -p "$TMPDIR"
+          fi
+          cargo test --manifest-path src-tauri/Cargo.toml --lib
