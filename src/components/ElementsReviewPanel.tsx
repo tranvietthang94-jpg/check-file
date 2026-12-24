@@ -29,7 +29,7 @@ export function ElementsReviewPanel() {
       }}
     >
       <div className="flex items-center justify-between">
-        <span className="text-[10px] font-semibold uppercase tracking-wide text-neutral-400">
+        <span className="text-[11px] font-semibold uppercase tracking-wide text-neutral-400">
           Thành phần
         </span>
         <IconButton

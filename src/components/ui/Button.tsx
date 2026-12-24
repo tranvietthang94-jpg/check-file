@@ -6,7 +6,7 @@ type ButtonSize = "sm" | "md";
 
 const VARIANT_CLASSES: Record<ButtonVariant, string> = {
   primary:
-    "border border-blue-600 bg-blue-600 font-medium text-white hover:border-blue-500 hover:bg-blue-500",
+    "border border-green-500 bg-green-500 font-semibold text-neutral-950 hover:brightness-110",
   secondary:
     "border border-neutral-700 bg-neutral-900 text-neutral-200 hover:border-neutral-600 hover:bg-neutral-800",
   ghost: "border border-transparent text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200",
@@ -48,8 +48,7 @@ export function Button({
       type="button"
       {...rest}
       className={cn(
-        "inline-flex shrink-0 items-center justify-center transition-colors",
-        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/60",
+        "inline-flex shrink-0 items-center justify-center transition-[color,background-color,border-color,filter,transform] duration-150 active:scale-[0.97]",
         "disabled:pointer-events-none disabled:opacity-40",
         VARIANT_CLASSES[variant],
         variant === "ghost" && active && ACTIVE_GHOST,

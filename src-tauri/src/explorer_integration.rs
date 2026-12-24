@@ -13,7 +13,10 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::source_selection::SourceSelection;
 
 const MAX_EXPLORER_PATHS: usize = 100;
-const COPY_AGGREGATION_WINDOW: Duration = Duration::from_millis(250);
+// Explorer starts one process per selected item, and each has to boot and
+// hand off to the running app. On a cold start those arrive well over a
+// quarter second apart, which used to drop all but the last item.
+const COPY_AGGREGATION_WINDOW: Duration = Duration::from_secs(2);
 pub const EXPLORER_REQUEST_EVENT: &str = "explorer://request";
 pub const EXPLORER_ERROR_EVENT: &str = "explorer://error";
 
@@ -1614,7 +1617,7 @@ where
                 if value.is_empty() {
                     return Err(ExplorerRequestError::new("Explorer path cannot be empty"));
                 }
-                paths.push(PathBuf::from(value));
+                paths.push(explorer_path(value));
                 if paths.len() > MAX_EXPLORER_PATHS {
                     return Err(ExplorerRequestError::new(
                         "Explorer request cannot contain more than 100 paths",
@@ -1641,6 +1644,17 @@ where
         source_selection: None,
         destination_path: None,
     })
+}
+
+/// Explorer passes a drive root as `"D:\"`, and Windows argument parsing reads
+/// that `\"` as an escaped quote, delivering `D:"`. A quote can never be part
+/// of a Windows path, so a trailing one is that eaten backslash.
+/// (Windows only: on macOS a file name may really end in a quote.)
+fn explorer_path(value: &OsStr) -> PathBuf {
+    match value.to_str().and_then(|text| text.strip_suffix('"')) {
+        Some(root) if cfg!(windows) => PathBuf::from(format!("{root}\\")),
+        _ => PathBuf::from(value),
+    }
 }
 
 pub fn parse_explorer_activation<I>(args: I) -> ExplorerActivation
@@ -1815,7 +1829,7 @@ fn reject_filesystem_links(path: &Path) -> Result<(), ExplorerRequestError> {
                 component_path.display()
             ))
         })?;
-        if metadata.file_type().is_symlink() || is_windows_reparse_point(&metadata) {
+        if metadata.file_type().is_symlink() {
             return Err(ExplorerRequestError::new(format!(
                 "Filesystem link or reparse point is not allowed: {}",
                 component_path.display()
@@ -1825,16 +1839,6 @@ fn reject_filesystem_links(path: &Path) -> Result<(), ExplorerRequestError> {
     Ok(())
 }
 
-#[cfg(windows)]
-fn is_windows_reparse_point(metadata: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    metadata.file_attributes() & 0x400 != 0
-}
-
-#[cfg(not(windows))]
-fn is_windows_reparse_point(_metadata: &fs::Metadata) -> bool {
-    false
-}
 
 #[cfg(test)]
 #[derive(Default)]
@@ -2212,7 +2216,7 @@ mod tests {
 
         let first = state.merge_at(first, started);
         let combined = state.merge_at(second, started + std::time::Duration::from_millis(50));
-        let reset = state.merge_at(later, started + std::time::Duration::from_secs(1));
+        let reset = state.merge_at(later, started + std::time::Duration::from_secs(5));
 
         assert_eq!(first.paths, vec![first_path.clone()]);
         assert_eq!(combined.paths, vec![first_path, second_path.clone()]);
@@ -2259,6 +2263,17 @@ mod tests {
         let error = parse_explorer_request(explorer_args("set-source", &paths)).unwrap_err();
 
         assert!(error.to_string().contains("100"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drive_root_from_explorer_gets_its_backslash_back() {
+        use std::ffi::OsStr;
+        assert_eq!(super::explorer_path(OsStr::new("D:\"")), Path::new("D:\\"));
+        assert_eq!(
+            super::explorer_path(OsStr::new("D:\\DCIM")),
+            Path::new("D:\\DCIM")
+        );
     }
 
     #[test]

@@ -467,7 +467,13 @@ impl<'a> ProgressTracker<'a> {
     }
 }
 
-pub(crate) fn scan_source(source: &Path) -> std::io::Result<Vec<FileEntry>> {
+/// Folders the walk could not read are pushed to `unreadable` instead of
+/// being dropped, so the job reports them as failures rather than finishing
+/// "clean" with footage missing.
+pub(crate) fn scan_source(
+    source: &Path,
+    unreadable: &mut Vec<FailedFile>,
+) -> std::io::Result<Vec<FileEntry>> {
     crate::path_safety::revalidate_source(source, source)?;
     if !source.exists() {
         return Err(std::io::Error::new(
@@ -487,7 +493,26 @@ pub(crate) fn scan_source(source: &Path) -> std::io::Result<Vec<FileEntry>> {
     }
 
     let mut entries = Vec::new();
-    for entry in WalkDir::new(source).into_iter().filter_map(|e| e.ok()) {
+    // OS housekeeping folders (e.g. `System Volume Information`) are never
+    // copied and are routinely access-denied, so they are not descended into.
+    let walker = WalkDir::new(source).into_iter().filter_entry(|e| {
+        e.depth() == 0
+            || !organize::is_os_junk_file(e.path().strip_prefix(source).unwrap_or(e.path()))
+    });
+    for entry in walker {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                unreadable.push(FailedFile {
+                    path: err
+                        .path()
+                        .map(|p| p.strip_prefix(source).unwrap_or(p).display().to_string())
+                        .unwrap_or_else(|| source.display().to_string()),
+                    message: format!("could not read source folder: {err}"),
+                });
+                continue;
+            }
+        };
         if entry.file_type().is_file() {
             let absolute = entry.path().to_path_buf();
             crate::path_safety::revalidate_source(source, &absolute)?;
@@ -541,7 +566,7 @@ pub(crate) fn scan_source_selection(
             let entry = entry.map_err(|error| std::io::Error::other(error.to_string()))?;
             crate::path_safety::revalidate_source(selection.common_root(), entry.path())?;
             let metadata = fs::symlink_metadata(entry.path())?;
-            if metadata.file_type().is_symlink() || is_windows_reparse_point(&metadata) {
+            if metadata.file_type().is_symlink() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!(
@@ -585,7 +610,7 @@ fn mirror_selected_directories(
             let entry = entry.map_err(|error| std::io::Error::other(error.to_string()))?;
             crate::path_safety::revalidate_source(selection.common_root(), entry.path())?;
             let metadata = fs::symlink_metadata(entry.path())?;
-            if metadata.file_type().is_symlink() || is_windows_reparse_point(&metadata) {
+            if metadata.file_type().is_symlink() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!(
@@ -618,16 +643,6 @@ fn mirror_selected_directories(
     Ok(())
 }
 
-#[cfg(windows)]
-fn is_windows_reparse_point(metadata: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    metadata.file_attributes() & 0x400 != 0
-}
-
-#[cfg(not(windows))]
-fn is_windows_reparse_point(_metadata: &fs::Metadata) -> bool {
-    false
-}
 
 fn paths_overlap(left: &Path, right: &Path) -> bool {
     left == right || left.starts_with(right) || right.starts_with(left)
@@ -758,31 +773,45 @@ pub(crate) struct SharedRead {
     pub source_hash: Option<String>,
     pub legacy_hash: Option<String>,
     pub cancelled: bool,
+    /// One slot per lane, in lane order: `Some(message)` when that lane's
+    /// staging file could not be opened, written or flushed. The other lanes
+    /// are unaffected.
+    pub lane_errors: Vec<Option<String>>,
 }
 
 /// Reads `reader` once and writes every chunk to every writer. `reads` of the
 /// source do not multiply by the writer count — that is the single-read
 /// multi-write lane. `on_chunk` sees each chunk once, after it has been
 /// written, so a hasher can cover the bytes that actually went out.
+///
+/// A writer that fails (full or unplugged destination) is recorded in the
+/// returned per-writer error list and skipped from then on; the remaining
+/// writers keep receiving every chunk. Only a source read error is `Err`.
 pub(crate) fn copy_chunks_to_writers(
     reader: &mut dyn Read,
     writers: &mut [&mut dyn Write],
     buffer: &mut [u8],
     mut cancelled: impl FnMut() -> bool,
     mut on_chunk: impl FnMut(&[u8]),
-) -> std::io::Result<(u64, bool)> {
+) -> std::io::Result<(u64, bool, Vec<Option<std::io::Error>>)> {
     let mut bytes = 0u64;
+    let mut errors: Vec<Option<std::io::Error>> = writers.iter().map(|_| None).collect();
     loop {
         if cancelled() {
-            return Ok((bytes, true));
+            return Ok((bytes, true, errors));
         }
         let n = reader.read(buffer)?;
-        if n == 0 {
-            return Ok((bytes, false));
+        // Nothing left to read, or no writer left to feed.
+        if n == 0 || (!errors.is_empty() && errors.iter().all(Option::is_some)) {
+            return Ok((bytes, false, errors));
         }
         let chunk = &buffer[..n];
-        for writer in writers.iter_mut() {
-            writer.write_all(chunk)?;
+        for (writer, error) in writers.iter_mut().zip(errors.iter_mut()) {
+            if error.is_none() {
+                if let Err(err) = writer.write_all(chunk) {
+                    *error = Some(err);
+                }
+            }
         }
         on_chunk(chunk);
         bytes += n as u64;
@@ -810,14 +839,30 @@ pub(crate) fn read_once_write_many(
             source_hash: None,
             legacy_hash: None,
             cancelled: false,
+            lane_errors: Vec::new(),
         });
     }
     crate::path_safety::revalidate_source(source_root, source_file)?;
     let mut src_file = fs::File::open(source_file)?;
-    let mut staging_files = Vec::with_capacity(lanes.len());
-    for (destination_root, staging) in lanes {
-        crate::path_safety::revalidate_destination(destination_root, staging)?;
-        staging_files.push(fs::File::create(staging)?);
+    let mut lane_errors: Vec<Option<String>> = vec![None; lanes.len()];
+    // (lane index, staging file) for every lane that could be opened.
+    let mut staging_files: Vec<(usize, fs::File)> = Vec::with_capacity(lanes.len());
+    for (lane_index, (destination_root, staging)) in lanes.iter().enumerate() {
+        match crate::path_safety::revalidate_destination(destination_root, staging)
+            .and_then(|()| fs::File::create(staging))
+        {
+            Ok(file) => staging_files.push((lane_index, file)),
+            Err(err) => lane_errors[lane_index] = Some(err.to_string()),
+        }
+    }
+    if staging_files.is_empty() {
+        return Ok(SharedRead {
+            bytes: 0,
+            source_hash: None,
+            legacy_hash: None,
+            cancelled: false,
+            lane_errors,
+        });
     }
     let mut hasher = compute_hash.then(|| StreamingHasher::new(checksum_algorithm));
     let mut legacy_hasher = compute_hash
@@ -826,9 +871,9 @@ pub(crate) fn read_once_write_many(
         .map(StreamingHasher::new);
     let mut writers: Vec<&mut dyn Write> = staging_files
         .iter_mut()
-        .map(|f| f as &mut dyn Write)
+        .map(|(_, f)| f as &mut dyn Write)
         .collect();
-    let (bytes, cancelled) = copy_chunks_to_writers(
+    let (bytes, cancelled, write_errors) = copy_chunks_to_writers(
         &mut src_file,
         &mut writers,
         buffer,
@@ -843,10 +888,14 @@ pub(crate) fn read_once_write_many(
         },
     )?;
     drop(writers);
-    if !cancelled {
-        for file in &staging_files {
+    for ((lane_index, file), write_error) in staging_files.iter().zip(write_errors) {
+        if let Some(err) = write_error {
+            lane_errors[*lane_index] = Some(err.to_string());
+        } else if !cancelled {
             let _ = file.set_modified(source_modified);
-            file.sync_all()?;
+            if let Err(err) = file.sync_all() {
+                lane_errors[*lane_index] = Some(err.to_string());
+            }
         }
     }
     Ok(SharedRead {
@@ -854,6 +903,7 @@ pub(crate) fn read_once_write_many(
         source_hash: hasher.map(|h| h.finalize_hex()),
         legacy_hash: legacy_hasher.map(|h| h.finalize_hex()),
         cancelled,
+        lane_errors,
     })
 }
 
@@ -994,7 +1044,11 @@ fn run_copy_core_inner(
                 &destination.display().to_string(),
             ))
             .is_some_and(|(a, b)| a == b);
-    let mut entries = match selection.map_or_else(|| scan_source(source), scan_source_selection) {
+    let mut scan_failures = Vec::new();
+    let mut entries = match selection.map_or_else(
+        || scan_source(source, &mut scan_failures),
+        scan_source_selection,
+    ) {
         Ok(e) => e,
         Err(err) => {
             return CopyOutcome {
@@ -1077,24 +1131,28 @@ fn run_copy_core_inner(
         .collect();
 
     let compute_hash = verification_mode != VerificationMode::Transfer;
-    // Deleting the only copy of a source file is never worth the speed of
-    // Transfer mode's size-only check -- Move only ever acts on a file once
-    // it's been through an actual hash comparison.
-    let can_move = move_after_transfer && compute_hash;
+    // Move deletes the source, so it only runs when the destination has been
+    // read back and compared (Source & Destination). Source mode hashes the
+    // source alone and would delete it without ever checking what was written.
+    let can_move =
+        move_after_transfer && verification_mode == VerificationMode::SourceAndDestination;
     // MHL Awareness: if the source already carries an MHL (e.g. from a camera
     // system or a prior offload) recording a matching size/mtime for this
     // exact checksum algorithm, its checksum can stand in for hashing the
     // source again -- the file itself still gets copied and, in
     // Source & Destination mode, the destination is still independently
     // re-read and compared, so no integrity guarantee is weakened.
-    let source_mhl_index = if compute_hash {
+    // Only reused where the destination is still read back and compared
+    // against it. In Source mode nothing would ever read real bytes, so a
+    // file that rotted since the MHL was written would be recorded as verified.
+    let source_mhl_index = if verification_mode == VerificationMode::SourceAndDestination {
         mhl::load_source_mhl_index(source)
     } else {
         HashMap::new()
     };
     let mut tracker = ProgressTracker::new(sink, job_id.clone(), total_bytes, total_files);
     let mut buffer = vec![0u8; CHUNK_SIZE];
-    let mut failed_files = Vec::new();
+    let mut failed_files = scan_failures;
     let mut verified_files = Vec::new();
     let mut skipped_files = Vec::new();
     let mut renamed_files = Vec::new();
@@ -1102,6 +1160,9 @@ fn run_copy_core_inner(
     let mut deleted_source_files = Vec::new();
     let mut move_delete_failed = Vec::new();
     let mut cancelled = false;
+    // Destination-relative names this job has already used (lowercased:
+    // Windows and default macOS volumes are case-insensitive).
+    let mut produced: HashSet<String> = HashSet::new();
 
     for (index, entry) in entries.iter().enumerate() {
         if cancel_flag.load(Ordering::SeqCst) {
@@ -1133,7 +1194,14 @@ fn run_copy_core_inner(
             reel,
             camera,
         };
-        let organized_relative = organize::build_destination_path(&entry.relative, &ctx, organize);
+        // Two source files can render to one name (Flatten, or a template
+        // without a counter). Without this, Duplicate Detection would take the
+        // first one -- just written by this very job -- for "already offloaded"
+        // and silently skip the second.
+        let organized_relative = dedup::claim_unique_name(
+            organize::build_destination_path(&entry.relative, &ctx, organize),
+            &mut produced,
+        );
 
         let mut dest_path =
             match crate::path_safety::safe_destination(destination, &organized_relative) {
@@ -1252,8 +1320,7 @@ fn run_copy_core_inner(
                         }
                         _ => {
                             let new_path = dedup::next_available_name(&dest_path);
-                            copy_display = entry
-                                .relative
+                            copy_display = organized_relative
                                 .parent()
                                 .unwrap_or_else(|| Path::new(""))
                                 .join(new_path.file_name().unwrap_or_default())
@@ -1276,8 +1343,7 @@ fn run_copy_core_inner(
                 }
             }
             Ok(DuplicateAction::Rename(new_path)) => {
-                copy_display = entry
-                    .relative
+                copy_display = organized_relative
                     .parent()
                     .unwrap_or_else(|| Path::new(""))
                     .join(new_path.file_name().unwrap_or_default())
@@ -1298,6 +1364,11 @@ fn run_copy_core_inner(
             }
         }
 
+        // A Duplicate Detection rename also takes a name later files must avoid.
+        produced.insert(dedup::name_key(
+            &organized_relative.with_file_name(dest_path.file_name().unwrap_or_default()),
+        ));
+
         let known_hash = mhl::reusable_checksum(
             &source_mhl_index,
             &entry.relative,
@@ -1312,7 +1383,9 @@ fn run_copy_core_inner(
             // verification mode would do) so Reports/MHLs get a real
             // checksum -- only the write side skips the redundant
             // copy-then-delete dance a cross-volume Move needs.
-            let (hash, legacy_hash) = if compute_hash_for_this_file {
+            // Never reuses a source-MHL checksum: a rename has no destination
+            // re-read to check that checksum against.
+            let (hash, legacy_hash) = if compute_hash {
                 if let Err(err) = crate::path_safety::revalidate_source(source, &entry.absolute) {
                     failed_files.push(FailedFile {
                         path: copy_display.clone(),
@@ -1691,7 +1764,7 @@ pub struct TransferOptions {
 }
 
 impl TransferOptions {
-    fn copy_options(&self) -> CopyOptions<'_> {
+    pub(crate) fn copy_options(&self) -> CopyOptions<'_> {
         CopyOptions::new(
             self.verification_mode,
             self.checksum_algorithm,
@@ -1760,6 +1833,42 @@ pub fn run_copy_job<R: Runtime>(app_handle: AppHandle<R>, request: CopyJobReques
     outcome
 }
 
+/// Writes the combined MHL (and the per-file ones when asked). Returns the
+/// MHL path plus the job's failures with any manifest that could not be
+/// written added, so a job never reports clean while its proof is missing.
+fn write_manifests(
+    destination: &Path,
+    options: &TransferOptions,
+    started_at: SystemTime,
+    finished_at: SystemTime,
+    outcome: &CopyOutcome,
+) -> (Option<String>, Vec<FailedFile>) {
+    let mut failed_files = outcome.failed_files.clone();
+    let mhl_path = match mhl::write_mhl(destination, &outcome.mhl_entries, started_at, finished_at)
+    {
+        Ok(path) => path.map(|p| p.display().to_string()),
+        Err(err) => {
+            failed_files.push(FailedFile {
+                path: destination.display().to_string(),
+                message: format!("could not write the MHL: {err}"),
+            });
+            None
+        }
+    };
+    if options.create_per_file_mhl {
+        let written =
+            mhl::write_per_file_mhls(destination, &outcome.mhl_entries, started_at, finished_at);
+        let missing = outcome.mhl_entries.len() - written.len();
+        if missing > 0 {
+            failed_files.push(FailedFile {
+                path: destination.display().to_string(),
+                message: format!("could not write {missing} per-file MHL(s)"),
+            });
+        }
+    }
+    (mhl_path, failed_files)
+}
+
 /// Writes the MHL and transfer log, then emits the terminal event. Shared by
 /// the single-destination job and the parallel fan-out so both leave the same
 /// audit trail. The complete/cancelled event is emitted only after the files
@@ -1774,16 +1883,10 @@ pub(crate) fn finish_job<R: Runtime>(
     finished_at: SystemTime,
     outcome: &CopyOutcome,
 ) {
-    let mhl_path = mhl::write_mhl(destination, &outcome.mhl_entries, started_at, finished_at)
-        .ok()
-        .flatten()
-        .map(|p| p.display().to_string());
+    let (mhl_path, mut failed_files) =
+        write_manifests(destination, options, started_at, finished_at, outcome);
 
-    if options.create_per_file_mhl {
-        mhl::write_per_file_mhls(destination, &outcome.mhl_entries, started_at, finished_at);
-    }
-
-    let log_entry = TransferLogEntry {
+    let mut log_entry = TransferLogEntry {
         job_id: job_id.to_string(),
         source_name: options.source_name.clone(),
         source: source.display().to_string(),
@@ -1794,7 +1897,7 @@ pub(crate) fn finish_job<R: Runtime>(
         finished_at: mhl::iso8601(finished_at),
         files_copied: outcome.files_copied,
         bytes_copied: outcome.bytes_copied,
-        failed_files: outcome.failed_files.clone(),
+        failed_files: failed_files.clone(),
         verified_files: outcome.verified_files.clone(),
         skipped_files: outcome.skipped_files.clone(),
         renamed_files: outcome.renamed_files.clone(),
@@ -1805,9 +1908,22 @@ pub(crate) fn finish_job<R: Runtime>(
         mhl_path,
         cancelled: outcome.cancelled,
     };
-    let _ = transfer_log::save_log(app_handle, &log_entry);
+    // The destination copy goes first so that, if it fails, the app's own
+    // log (written next) still records that it is missing.
     if options.save_log_to_destination {
-        let _ = transfer_log::save_log_to_dir(destination, &log_entry);
+        if let Err(err) = transfer_log::save_log_to_dir(destination, &log_entry) {
+            failed_files.push(FailedFile {
+                path: destination.display().to_string(),
+                message: format!("could not save the transfer log to the destination: {err}"),
+            });
+            log_entry.failed_files = failed_files.clone();
+        }
+    }
+    if let Err(err) = transfer_log::save_log(app_handle, &log_entry) {
+        failed_files.push(FailedFile {
+            path: job_id.to_string(),
+            message: format!("could not save the transfer log: {err}"),
+        });
     }
 
     if outcome.cancelled {
@@ -1824,7 +1940,7 @@ pub(crate) fn finish_job<R: Runtime>(
                 job_id: job_id.to_string(),
                 files_copied: outcome.files_copied,
                 bytes_copied: outcome.bytes_copied,
-                failed_files: outcome.failed_files.clone(),
+                failed_files,
                 verified_files: outcome.verified_files.clone(),
                 skipped_files: outcome.skipped_files.clone(),
                 renamed_files: outcome.renamed_files.clone(),
@@ -1880,10 +1996,11 @@ mod tests {
         let mut second = Vec::new();
         let mut buffer = [0u8; 4];
         let mut writers: [&mut dyn Write; 2] = [&mut first, &mut second];
-        let (bytes, cancelled) =
+        let (bytes, cancelled, errors) =
             copy_chunks_to_writers(&mut reader, &mut writers, &mut buffer, || false, |_| {})
                 .unwrap();
         assert!(!cancelled);
+        assert!(errors.iter().all(Option::is_none));
         assert_eq!(bytes, 10);
         assert_eq!(first, vec![7u8; 10]);
         assert_eq!(second, first);
@@ -1891,6 +2008,76 @@ mod tests {
             reader.reads, 3,
             "three source reads, not three per destination"
         );
+    }
+
+    #[test]
+    fn a_manifest_that_cannot_be_written_fails_the_job() {
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        fs::write(source.path().join("clip.mov"), b"footage").unwrap();
+        let options = TransferOptions {
+            verification_mode: VerificationMode::SourceAndDestination,
+            checksum_algorithm: ChecksumAlgorithm::Xxh64,
+            source_name: "A-Cam".to_string(),
+            organize: OrganizeSettings::default(),
+            move_after_transfer: false,
+            move_same_volume: false,
+            legacy_checksum_algorithm: None,
+            save_log_to_destination: false,
+            create_per_file_mhl: true,
+        };
+        let outcome = run_copy_core(
+            &NoopSink,
+            "manifest".to_string(),
+            source.path(),
+            destination.path(),
+            &AtomicBool::new(false),
+            options.copy_options(),
+        );
+        assert!(outcome.failed_files.is_empty());
+        let now = SystemTime::now();
+
+        let (mhl_path, failed) = write_manifests(destination.path(), &options, now, now, &outcome);
+        assert!(mhl_path.is_some());
+        assert!(failed.is_empty());
+
+        // A destination that is gone (here: a plain file where the folder
+        // should be) cannot take either manifest.
+        let unwritable = destination.path().join("clip.mov");
+        let (mhl_path, failed) = write_manifests(&unwritable, &options, now, now, &outcome);
+        assert!(mhl_path.is_none());
+        assert_eq!(failed.len(), 2, "combined MHL and per-file MHL: {failed:?}");
+    }
+
+    struct FullDisk;
+    impl Write for FullDisk {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("disk full"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failing_lane_does_not_stop_the_other_lanes() {
+        let mut reader = CountingReader {
+            data: vec![7u8; 10],
+            pos: 0,
+            reads: 0,
+        };
+        let mut good = Vec::new();
+        let mut full = FullDisk;
+        let mut buffer = [0u8; 4];
+        let mut writers: [&mut dyn Write; 2] = [&mut full, &mut good];
+        let (bytes, cancelled, errors) =
+            copy_chunks_to_writers(&mut reader, &mut writers, &mut buffer, || false, |_| {})
+                .unwrap();
+        assert!(!cancelled);
+        assert_eq!(bytes, 10);
+        assert!(errors[0].is_some());
+        assert!(errors[1].is_none());
+        assert_eq!(good, vec![7u8; 10]);
     }
 
     struct SwapSelectedFileForLinkOnScan {
@@ -1940,6 +2127,139 @@ mod tests {
     }
 
     #[test]
+    fn move_keeps_the_source_when_the_destination_was_not_read_back() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let source_file = src_dir.path().join("clip.mov");
+        fs::write(&source_file, b"footage").unwrap();
+
+        let outcome = run_copy_core(
+            &NoopSink,
+            "move-source-mode".to_string(),
+            src_dir.path(),
+            dst_dir.path(),
+            &AtomicBool::new(false),
+            crate::copy_engine::CopyOptions::new(
+                VerificationMode::Source,
+                ChecksumAlgorithm::Xxh64,
+                "CARD",
+                &OrganizeSettings::default(),
+                true,
+                false,
+                None,
+            ),
+        );
+
+        assert!(outcome.failed_files.is_empty());
+        assert!(dst_dir.path().join("clip.mov").exists());
+        assert!(source_file.exists(), "Source mode never checked the copy");
+        assert!(outcome.deleted_source_files.is_empty());
+    }
+
+    #[test]
+    fn same_named_files_in_one_job_are_both_copied_when_flattened() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        // Same name, same size, written within the mtime tolerance.
+        fs::create_dir_all(src_dir.path().join("a")).unwrap();
+        fs::create_dir_all(src_dir.path().join("b")).unwrap();
+        fs::write(src_dir.path().join("a").join("clip.mov"), b"AAAA").unwrap();
+        fs::write(src_dir.path().join("b").join("clip.mov"), b"BBBB").unwrap();
+        let organize = OrganizeSettings {
+            flatten: true,
+            ..OrganizeSettings::default()
+        };
+
+        let outcome = run_copy_core(
+            &NoopSink,
+            "flatten-collision".to_string(),
+            src_dir.path(),
+            dst_dir.path(),
+            &AtomicBool::new(false),
+            crate::copy_engine::CopyOptions::new(
+                VerificationMode::SourceAndDestination,
+                ChecksumAlgorithm::Xxh64,
+                "CARD",
+                &organize,
+                false,
+                false,
+                None,
+            ),
+        );
+
+        assert!(outcome.failed_files.is_empty());
+        assert!(outcome.skipped_files.is_empty(), "nothing may be skipped");
+        assert_eq!(outcome.files_copied, 2);
+        let mut copied = vec![
+            fs::read(dst_dir.path().join("clip.mov")).unwrap(),
+            fs::read(dst_dir.path().join("clip 2.mov")).unwrap(),
+        ];
+        copied.sort();
+        assert_eq!(copied, vec![b"AAAA".to_vec(), b"BBBB".to_vec()]);
+        assert!(outcome.missing_files.is_empty());
+    }
+
+    #[test]
+    fn renamed_file_is_recorded_in_its_organized_folder() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(src_dir.path().join("DCIM")).unwrap();
+        fs::write(src_dir.path().join("DCIM").join("clip.mov"), b"new footage").unwrap();
+        // A different file already sits at the flattened destination name.
+        fs::write(dst_dir.path().join("clip.mov"), b"old").unwrap();
+        let organize = OrganizeSettings {
+            flatten: true,
+            ..OrganizeSettings::default()
+        };
+
+        let outcome = run_copy_core(
+            &NoopSink,
+            "flatten-rename".to_string(),
+            src_dir.path(),
+            dst_dir.path(),
+            &AtomicBool::new(false),
+            crate::copy_engine::CopyOptions::new(
+                VerificationMode::SourceAndDestination,
+                ChecksumAlgorithm::Xxh64,
+                "CARD",
+                &organize,
+                false,
+                false,
+                None,
+            ),
+        );
+
+        assert!(outcome.failed_files.is_empty());
+        assert_eq!(outcome.mhl_entries[0].relative_path, "clip 2.mov");
+        assert_eq!(outcome.renamed_files[0].renamed_to, "clip 2.mov");
+        assert!(outcome.missing_files.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_source_folder_is_reported_not_dropped() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("clip.mov"), b"footage").unwrap();
+        fs::write(dir.path().join("ok.mov"), b"footage").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        // root ignores permission bits, so there is nothing to observe there
+        let enforced = fs::read_dir(&locked).is_err();
+
+        let mut unreadable = Vec::new();
+        let entries = scan_source(dir.path(), &mut unreadable).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+        if enforced {
+            assert_eq!(entries.len(), 1);
+            assert_eq!(unreadable.len(), 1);
+            assert!(unreadable[0].path.contains("locked"));
+        }
+    }
+
+    #[test]
     fn source_scan_ignores_symlinks() {
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
@@ -1959,7 +2279,7 @@ mod tests {
         )
         .unwrap();
 
-        let entries = scan_source(dir.path()).unwrap();
+        let entries = scan_source(dir.path(), &mut Vec::new()).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].relative, Path::new("inside.mov"));
     }
@@ -3104,7 +3424,7 @@ mod tests {
     }
 
     #[test]
-    fn mhl_awareness_reuses_a_matching_source_checksum_instead_of_rehashing() {
+    fn mhl_awareness_reuses_a_source_checksum_only_when_the_destination_is_checked() {
         let src_dir = tempfile::tempdir().unwrap();
         let dst_dir = tempfile::tempdir().unwrap();
         let src_file = src_dir.path().join("clip.mp4");
@@ -3133,24 +3453,27 @@ mod tests {
         )
         .unwrap();
 
-        let cancel_flag = AtomicBool::new(false);
-        let outcome = run_copy_core(
-            &NoopSink,
-            "job-mhl-awareness".to_string(),
-            src_dir.path(),
-            dst_dir.path(),
-            &cancel_flag,
-            crate::copy_engine::CopyOptions::new(
-                VerificationMode::Source,
-                ChecksumAlgorithm::Xxh64,
-                "Source",
-                &OrganizeSettings::default(),
-                false,
-                false,
-                None,
-            ),
-        );
+        let run = |mode: VerificationMode, destination: &Path| {
+            run_copy_core(
+                &NoopSink,
+                "job-mhl-awareness".to_string(),
+                src_dir.path(),
+                destination,
+                &AtomicBool::new(false),
+                crate::copy_engine::CopyOptions::new(
+                    mode,
+                    ChecksumAlgorithm::Xxh64,
+                    "Source",
+                    &OrganizeSettings::default(),
+                    false,
+                    false,
+                    None,
+                ),
+            )
+        };
 
+        // Source mode never reads the destination, so it must hash for real.
+        let outcome = run(VerificationMode::Source, dst_dir.path());
         assert!(outcome.failed_files.is_empty());
         let clip_verification = outcome
             .verified_files
@@ -3158,9 +3481,20 @@ mod tests {
             .find(|f| f.path == "clip.mp4")
             .expect("clip.mp4 should have been copied and verified");
         assert_eq!(
-            clip_verification.checksum, "deadbeefdeadbeef",
-            "the reused MHL checksum should be recorded, proving the source wasn't rehashed"
+            clip_verification.checksum,
+            checksum::hash_file(&src_file, ChecksumAlgorithm::Xxh64).unwrap(),
+            "Source mode must not record a checksum it never computed"
         );
+
+        // Source & Destination reuses it, and the destination re-read then
+        // catches that the bytes do not match the bogus value.
+        let second_dst = tempfile::tempdir().unwrap();
+        let outcome = run(VerificationMode::SourceAndDestination, second_dst.path());
+        assert!(
+            outcome.failed_files.iter().any(|f| f.path == "clip.mp4"),
+            "the reused checksum must be checked against the destination"
+        );
+        assert!(!second_dst.path().join("clip.mp4").exists());
     }
 
     #[test]

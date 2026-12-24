@@ -91,9 +91,9 @@ export function MediaBrowser({ folder, entries, status, total, onClose }: MediaB
                 <span className="truncate text-xs font-medium" title={entry.path}>
                   {entry.path}
                 </span>
-                <span className="text-[10px] text-neutral-500">{formatBytes(entry.size)}</span>
+                <span className="text-[11px] text-neutral-500">{formatBytes(entry.size)}</span>
                 {line && (
-                  <span className="truncate text-[10px] text-neutral-500" title={line}>
+                  <span className="truncate text-[11px] text-neutral-500" title={line}>
                     {line}
                   </span>
                 )}

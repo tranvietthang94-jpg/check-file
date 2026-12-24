@@ -152,9 +152,17 @@ mod volume_signature_imp {
     /// documented CLI tool chosen over a DiskArbitration/IOKit FFI binding
     /// this project has no way to verify without real Mac hardware.
     pub fn volume_signature(path: &str) -> Option<String> {
+        // diskutil only knows volumes, not folders inside them, so the
+        // folder is first resolved to the device that holds it.
+        let df = Command::new("df").arg("-P").arg(path).output().ok()?;
+        if !df.status.success() {
+            return None;
+        }
+        let df_text = String::from_utf8_lossy(&df.stdout);
+        let device = df_text.lines().last()?.split_whitespace().next()?;
         let output = Command::new("diskutil")
             .arg("info")
-            .arg(path)
+            .arg(device)
             .output()
             .ok()?;
         if !output.status.success() {

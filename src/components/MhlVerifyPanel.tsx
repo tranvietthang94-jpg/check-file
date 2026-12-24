@@ -36,16 +36,24 @@ function ReportCard({
   onRepair: (relativePath: string) => void;
 }) {
   const problems = report.results.filter((r) => r.status !== "verified" && r.status !== "noChecksumRecorded");
+  // Entries with no usable checksum were only size-checked: never green.
+  const unchecked = report.results.filter((r) => r.status === "noChecksumRecorded").length;
   return (
     <Panel className="px-2 py-1.5 text-xs">
       <div className="flex items-center justify-between gap-2">
         <span className="truncate font-mono" title={report.mhlPath}>
           {report.mhlPath}
         </span>
-        <Badge tone={problems.length === 0 ? "green" : "red"}>
-          {problems.length === 0
-            ? `${report.results.length} hợp lệ`
-            : `${problems.length} vấn đề`}
+        <Badge
+          tone={
+            problems.length > 0 ? "red" : unchecked > 0 || report.results.length === 0 ? "orange" : "green"
+          }
+        >
+          {problems.length > 0
+            ? `${problems.length} vấn đề`
+            : unchecked > 0
+              ? `${unchecked} chưa kiểm checksum`
+              : `${report.results.length} hợp lệ`}
         </Badge>
       </div>
       <ul className="mt-1 flex flex-col gap-0.5">
@@ -59,7 +67,7 @@ function ReportCard({
                   variant="secondary"
                   disabled={busy}
                   onClick={() => onRepair(r.relativePath)}
-                  className="w-fit px-1.5 py-0.5 text-[10px]"
+                  className="w-fit px-1.5 py-0.5 text-[11px]"
                 >
                   Lập kế hoạch sửa
                 </Button>
@@ -149,7 +157,7 @@ export function MhlVerifyPanel() {
         </Button>
       </div>
 
-      {error && <p className="text-[10px] text-red-400">{error}</p>}
+      {error && <p className="text-[11px] text-red-400">{error}</p>}
 
       {repairPlan && (
         <Panel className="flex flex-col gap-2 p-3" data-testid="repair-plan">
@@ -157,7 +165,7 @@ export function MhlVerifyPanel() {
             <SectionHeading as="h3">Kế hoạch sửa: {repairPlan.relativePath}</SectionHeading>
             <Button variant="ghost" onClick={closeRepairPlan}>Đóng</Button>
           </div>
-          <p className="text-[10px] text-neutral-500">
+          <p className="text-[11px] text-neutral-500">
             Chỉ các bản có checksum {repairPlan.algorithm.toUpperCase()} khớp MHL mới được hiển thị.
           </p>
           {repairPlan.candidates.length === 0 ? (
@@ -174,7 +182,7 @@ export function MhlVerifyPanel() {
                   />
                   <span className="min-w-0">
                     <span className="block truncate font-mono">{candidate.root}</span>
-                    <span className="block truncate text-[10px] text-green-500">{candidate.checksum}</span>
+                    <span className="block truncate text-[11px] text-green-500">{candidate.checksum}</span>
                   </span>
                 </label>
               ))}

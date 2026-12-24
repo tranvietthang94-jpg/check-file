@@ -55,13 +55,114 @@
      the brutalist pass's sharp 0px squares. */
 }
 
-/* Native checkbox/radio controls have no Tailwind utility hook in the
-   codebase (they're plain <input type="checkbox|radio">) -- accent-color is
-   the only way to bring them into the brand palette instead of the
-   browser-default blue. */
-input[type="checkbox"],
-input[type="radio"] {
-  accent-color: #19ed60;
+/* Global polish lives in the base layer so any component utility still wins.
+   It reaches the ~30 hand-styled inputs without touching each one. */
+@layer base {
+  :root {
+    color-scheme: dark; /* native scrollbars, date picker, select popup go dark */
+  }
+
+  body {
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  ::selection {
+    background: rgb(25 237 96 / 0.3);
+  }
+
+  /* One keyboard focus treatment for every control (WCAG 2.4.7). */
+  :focus-visible {
+    outline: 2px solid var(--color-green-500);
+    outline-offset: 2px;
+  }
+
+  input:not([type="checkbox"], [type="radio"], [type="file"]),
+  select,
+  textarea {
+    transition: border-color 150ms ease-out, box-shadow 150ms ease-out;
+  }
+
+  input:not([type="checkbox"], [type="radio"], [type="file"]):hover:not(:disabled, :focus-visible),
+  select:hover:not(:disabled, :focus-visible),
+  textarea:hover:not(:disabled, :focus-visible) {
+    border-color: var(--color-neutral-600);
+  }
+
+  input:not([type="checkbox"], [type="radio"], [type="file"]):focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: none;
+    border-color: var(--color-green-500);
+    box-shadow: 0 0 0 3px rgb(25 237 96 / 0.18);
+  }
+
+  ::placeholder {
+    color: var(--color-neutral-500);
+  }
+
+  input[type="checkbox"],
+  input[type="radio"] {
+    accent-color: var(--color-green-500);
+    cursor: pointer;
+  }
+
+  button:not(:disabled),
+  select:not(:disabled) {
+    cursor: pointer;
+  }
+
+  /* Sizes and speeds must not jitter as digits change. */
+  .font-mono {
+    font-variant-numeric: tabular-nums;
+  }
+
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--color-neutral-700);
+    border: 3px solid transparent;
+    border-radius: 9999px;
+    background-clip: content-box;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background-color: var(--color-neutral-600);
+  }
+}
+
+@keyframes modal-backdrop-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes modal-panel-in {
+  from {
+    transform: translateY(6px) scale(0.98);
+    opacity: 0;
+  }
+}
+
+.modal-backdrop {
+  animation: modal-backdrop-in 150ms ease-out;
+}
+
+.modal-panel {
+  animation: modal-panel-in 180ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 
 @keyframes endpoint-settle {

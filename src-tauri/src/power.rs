@@ -13,16 +13,36 @@ mod imp {
     const ES_SYSTEM_REQUIRED: u32 = 0x00000001;
     const ES_AWAYMODE_REQUIRED: u32 = 0x00000040;
 
-    pub fn prevent_sleep() {
-        unsafe {
-            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED);
+    // The execution state belongs to the thread that set it: another thread
+    // cannot clear it, and it is dropped when that thread exits. Jobs start
+    // and finish on different short-lived threads, so every call is sent to
+    // one thread that lives as long as the app.
+    static OWNER: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<u32>>> =
+        std::sync::OnceLock::new();
+
+    fn set_state(es_flags: u32) {
+        let owner = OWNER.get_or_init(|| {
+            let (sender, receiver) = std::sync::mpsc::channel::<u32>();
+            std::thread::spawn(move || {
+                for es_flags in receiver {
+                    unsafe {
+                        SetThreadExecutionState(es_flags);
+                    }
+                }
+            });
+            std::sync::Mutex::new(sender)
+        });
+        if let Ok(sender) = owner.lock() {
+            let _ = sender.send(es_flags);
         }
     }
 
+    pub fn prevent_sleep() {
+        set_state(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED);
+    }
+
     pub fn allow_sleep() {
-        unsafe {
-            SetThreadExecutionState(ES_CONTINUOUS);
-        }
+        set_state(ES_CONTINUOUS);
     }
 }
 

@@ -126,7 +126,7 @@ export function TemplateBuilder({
         }`}
       >
         {segments.length === 1 && segments[0].type === "text" && segments[0].value === "" && (
-          <span className="pointer-events-none absolute font-mono text-xs text-neutral-600">
+          <span className="pointer-events-none absolute font-mono text-xs text-neutral-500">
             {placeholder}
           </span>
         )}
@@ -188,7 +188,7 @@ export function TemplateBuilder({
         <div className="flex flex-col gap-1">
           {groups.map((group) => (
             <div key={group} className="flex flex-wrap items-center gap-1">
-              <span className="mr-1 text-[10px] uppercase tracking-wide text-neutral-600">
+              <span className="mr-1 text-[11px] uppercase tracking-wide text-neutral-500">
                 {group}
               </span>
               {tokens
@@ -201,7 +201,7 @@ export function TemplateBuilder({
                     onDragStart={(e) => e.dataTransfer.setData(TOKEN_DRAG_MIME, t.name)}
                     onClick={() => appendToken(t.name)}
                     title={`Thêm {${t.name}}`}
-                    className="rounded border border-neutral-700 bg-neutral-900 px-1.5 py-0.5 font-mono text-[10px] text-neutral-400 hover:border-green-500 hover:text-green-400"
+                    className="rounded border border-neutral-700 bg-neutral-900 px-1.5 py-0.5 font-mono text-[11px] text-neutral-400 hover:border-green-500 hover:text-green-400"
                   >
                     {t.name}
                   </button>

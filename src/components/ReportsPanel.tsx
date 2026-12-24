@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { useTransferLogStore } from "../state/transferLogStore";
 import { generateReport } from "../lib/tauri";
@@ -27,6 +27,12 @@ function readAsDataUrl(file: File): Promise<string> {
 
 export function ReportsPanel() {
   const logs = useTransferLogStore((s) => s.logs);
+  const refreshLogs = useTransferLogStore((s) => s.refresh);
+  // The log list is otherwise only loaded by the Log panel or after a
+  // transfer, so a freshly started app would show no past transfers here.
+  useEffect(() => {
+    refreshLogs();
+  }, [refreshLogs]);
 
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [title, setTitle] = useState("");
@@ -109,7 +115,7 @@ export function ReportsPanel() {
       ) : (
         <>
           <div className="flex flex-col gap-1">
-            <span className="text-[10px] uppercase tracking-wide text-neutral-500">
+            <span className="text-[11px] uppercase tracking-wide text-neutral-500">
               Đưa vào báo cáo
             </span>
             <ul className="grid grid-cols-1 gap-1 sm:grid-cols-2 lg:grid-cols-3">
@@ -136,7 +142,7 @@ export function ReportsPanel() {
 
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <label className="flex flex-col gap-1 text-xs">
-              <span className="text-[10px] uppercase tracking-wide text-neutral-500">Tiêu đề</span>
+              <span className="text-[11px] uppercase tracking-wide text-neutral-500">Tiêu đề</span>
               <input
                 value={title}
                 onChange={(e) => setTitle(e.currentTarget.value)}
@@ -148,7 +154,7 @@ export function ReportsPanel() {
 
             <div className="flex flex-col gap-1 text-xs">
               <label className="flex flex-col gap-1">
-                <span className="text-[10px] uppercase tracking-wide text-neutral-500">
+                <span className="text-[11px] uppercase tracking-wide text-neutral-500">
                   Logo (tùy chọn)
                 </span>
                 <div className="flex items-center gap-2">
@@ -177,15 +183,15 @@ export function ReportsPanel() {
                     alt="Xem trước logo"
                     className="h-8 max-w-[120px] object-contain"
                   />
-                  <span className="truncate text-[10px] text-neutral-500">{logoFileName}</span>
+                  <span className="truncate text-[11px] text-neutral-500">{logoFileName}</span>
                 </div>
               )}
-              {logoError && <span className="text-[10px] text-red-400">{logoError}</span>}
+              {logoError && <span className="text-[11px] text-red-400">{logoError}</span>}
             </div>
           </div>
 
           <label className="flex flex-col gap-1 text-xs">
-            <span className="text-[10px] uppercase tracking-wide text-neutral-500">Ghi chú</span>
+            <span className="text-[11px] uppercase tracking-wide text-neutral-500">Ghi chú</span>
             <textarea
               value={notes}
               onChange={(e) => setNotes(e.currentTarget.value)}
@@ -196,7 +202,7 @@ export function ReportsPanel() {
           </label>
 
           <label className="flex w-fit flex-col gap-1 text-xs">
-            <span className="text-[10px] uppercase tracking-wide text-neutral-500">Định dạng</span>
+            <span className="text-[11px] uppercase tracking-wide text-neutral-500">Định dạng</span>
             <select
               value={format}
               onChange={(e) => setFormat(e.currentTarget.value as ReportFormat)}
@@ -226,9 +232,9 @@ export function ReportsPanel() {
           </Button>
 
           {status && (
-            <p className="text-[10px] text-neutral-500">Đã lưu tại {status}.</p>
+            <p className="text-[11px] text-neutral-500">Đã lưu tại {status}.</p>
           )}
-          {error && <p className="text-[10px] text-red-400">{error}</p>}
+          {error && <p className="text-[11px] text-red-400">{error}</p>}
         </>
       )}
     </div>

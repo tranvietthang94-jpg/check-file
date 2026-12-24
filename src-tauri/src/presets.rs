@@ -54,6 +54,21 @@ fn preset_file_path(dir: &Path, name: &str) -> io::Result<PathBuf> {
 pub fn save_preset_to_dir(dir: &Path, preset: &Preset) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let path = preset_file_path(dir, &preset.name)?;
+    // Different names can map to one file ("A/B" and "A_B", or "a" and "A"
+    // on Windows). Saving over the same name is an update; anything else
+    // would silently destroy another preset.
+    let existing = fs::read_to_string(&path)
+        .ok()
+        .and_then(|contents| serde_json::from_str::<Preset>(&contents).ok());
+    if let Some(existing) = existing.filter(|existing| existing.name != preset.name) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "preset name is too similar to the existing preset \"{}\"",
+                existing.name
+            ),
+        ));
+    }
     let json = serde_json::to_string_pretty(preset).map_err(|e| io::Error::other(e.to_string()))?;
     fs::write(path, json)
 }
@@ -162,6 +177,17 @@ mod tests {
         let loaded = list_presets_from_dir(dir.path()).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].checksum_algorithm, ChecksumAlgorithm::Md5);
+    }
+
+    #[test]
+    fn a_name_that_maps_to_another_presets_file_does_not_overwrite_it() {
+        let dir = tempfile::tempdir().unwrap();
+        save_preset_to_dir(dir.path(), &sample_preset("A/B")).unwrap();
+
+        let err = save_preset_to_dir(dir.path(), &sample_preset("A_B")).unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(list_presets_from_dir(dir.path()).unwrap()[0].name, "A/B");
     }
 
     #[test]

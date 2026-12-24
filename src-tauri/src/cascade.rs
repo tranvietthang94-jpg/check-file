@@ -75,6 +75,38 @@ fn selection_for_relay(
     SourceSelection::new(primary.to_path_buf(), output_paths).map(Some)
 }
 
+fn without_move(mut options: copy_engine::TransferOptions) -> copy_engine::TransferOptions {
+    options.move_after_transfer = false;
+    options.move_same_volume = false;
+    options
+}
+
+/// Hop 1 may only delete the source when the primary is the sole destination.
+/// With relays still to run, the card would be wiped while only one copy
+/// exists -- and a failed relay could then never be retried from the source.
+fn hop1_options(
+    options: &copy_engine::TransferOptions,
+    relay_count: usize,
+) -> copy_engine::TransferOptions {
+    if relay_count == 0 {
+        options.clone()
+    } else {
+        without_move(options.clone())
+    }
+}
+
+/// Hop 2's "source" is the primary destination we just wrote and verified:
+/// it must never be deleted, and it is already renamed and filed, so the
+/// relay mirrors it as-is instead of applying the templates a second time.
+/// The paper-trail settings aren't destructive, so hop 2 still honors them.
+fn relay_options(options: &copy_engine::TransferOptions) -> copy_engine::TransferOptions {
+    let mut relay = without_move(options.clone());
+    relay.organize.rename_template = None;
+    relay.organize.folder_template = None;
+    relay.organize.flatten = false;
+    relay
+}
+
 struct SpawnJobRequest {
     source: PathBuf,
     source_selection: Option<SourceSelection>,
@@ -382,10 +414,6 @@ pub fn start_transfer_group<R: Runtime>(
                     return;
                 }
 
-                // Hop 1 has exactly one destination (primary) by construction,
-                // so it's always the unambiguous single-destination case Move
-                // is safe for -- regardless of how many `rest` destinations
-                // this cascade relays to afterward.
                 let outcome = copy_engine::run_copy_job(
                     app_handle_thread.clone(),
                     copy_engine::CopyJobRequest {
@@ -394,7 +422,7 @@ pub fn start_transfer_group<R: Runtime>(
                         source_selection: source_selection_thread.clone(),
                         destination: primary_thread.clone(),
                         cancel_flag,
-                        options: options_thread.clone(),
+                        options: hop1_options(&options_thread, rest.len()),
                     },
                 );
 
@@ -415,14 +443,6 @@ pub fn start_transfer_group<R: Runtime>(
                 };
 
                 for destination in rest {
-                    // Hop 2's "source" is the primary destination we just
-                    // wrote and verified -- it must never be deleted, so this
-                    // is never Move- or same-volume-move-eligible regardless
-                    // of the caller's settings. The paper-trail settings
-                    // aren't destructive, so hop 2 still honors them.
-                    let mut relay_options = options_thread.clone();
-                    relay_options.move_after_transfer = false;
-                    relay_options.move_same_volume = false;
                     spawn_job(
                         &app_handle_thread,
                         &group_id_thread,
@@ -431,7 +451,7 @@ pub fn start_transfer_group<R: Runtime>(
                             source_selection: relay_selection.clone(),
                             destination,
                             hop: 2,
-                            options: relay_options,
+                            options: relay_options(&options_thread),
                         },
                     );
                 }
@@ -511,6 +531,80 @@ mod tests {
             fs::read(secondary_dir.path().join("clip.mov")).unwrap(),
             b"camera card footage"
         );
+    }
+
+    fn test_options(
+        organize: OrganizeSettings,
+        move_after_transfer: bool,
+    ) -> copy_engine::TransferOptions {
+        copy_engine::TransferOptions {
+            verification_mode: VerificationMode::SourceAndDestination,
+            checksum_algorithm: ChecksumAlgorithm::Xxh64,
+            source_name: "A-Cam".to_string(),
+            organize,
+            move_after_transfer,
+            move_same_volume: move_after_transfer,
+            legacy_checksum_algorithm: None,
+            save_log_to_destination: false,
+            create_per_file_mhl: false,
+        }
+    }
+
+    #[test]
+    fn move_only_deletes_the_source_when_the_primary_is_the_last_copy_to_make() {
+        let options = test_options(OrganizeSettings::default(), true);
+
+        let alone = hop1_options(&options, 0);
+        assert!(alone.move_after_transfer && alone.move_same_volume);
+
+        let with_relays = hop1_options(&options, 2);
+        assert!(!with_relays.move_after_transfer && !with_relays.move_same_volume);
+    }
+
+    #[test]
+    fn relay_keeps_the_names_hop_one_already_gave_the_files() {
+        let source_dir = tempfile::tempdir().unwrap();
+        let primary_dir = tempfile::tempdir().unwrap();
+        let secondary_dir = tempfile::tempdir().unwrap();
+        fs::write(source_dir.path().join("clip.mov"), b"camera card footage").unwrap();
+        let options = test_options(
+            OrganizeSettings {
+                rename_template: Some("{Source Name}_{Filename}".to_string()),
+                ..OrganizeSettings::default()
+            },
+            false,
+        );
+        let cancel_flag = AtomicBool::new(false);
+
+        run_copy_core(
+            &NoopSink,
+            "hop1".to_string(),
+            source_dir.path(),
+            primary_dir.path(),
+            &cancel_flag,
+            options.copy_options(),
+        );
+        let relay = relay_options(&options);
+        let hop2 = run_copy_core(
+            &NoopSink,
+            "hop2".to_string(),
+            primary_dir.path(),
+            secondary_dir.path(),
+            &cancel_flag,
+            relay.copy_options(),
+        );
+
+        let names = |dir: &std::path::Path| -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        assert!(hop2.failed_files.is_empty());
+        assert_ne!(names(primary_dir.path()), vec!["clip.mov".to_string()]);
+        assert_eq!(names(secondary_dir.path()), names(primary_dir.path()));
     }
 
     #[test]

@@ -2,8 +2,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Rejects any existing symlink/junction/reparse-point component between
-/// `root` and `relative`, so writes cannot escape through filesystem links.
+/// Rejects any existing symlink or junction component between `root` and
+/// `relative`, so writes cannot escape through filesystem links. Reparse
+/// points that are not links (OneDrive and other cloud-synced folders) pass:
+/// on Windows `is_symlink()` is true only for symlinks and junctions.
 pub fn safe_destination(root: &Path, relative: &Path) -> io::Result<PathBuf> {
     guarded_path(root, relative, "destination")
 }
@@ -58,7 +60,7 @@ fn reject_link(path: &Path, kind: &str) -> io::Result<()> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err),
     };
-    if metadata.file_type().is_symlink() || is_windows_reparse_point(&metadata) {
+    if metadata.file_type().is_symlink() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
@@ -70,13 +72,30 @@ fn reject_link(path: &Path, kind: &str) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
-fn is_windows_reparse_point(metadata: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    metadata.file_attributes() & 0x400 != 0
-}
 
-#[cfg(not(windows))]
-fn is_windows_reparse_point(_metadata: &fs::Metadata) -> bool {
-    false
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// A junction is how a Windows folder is redirected without admin rights,
+    /// so it must stay rejected now that other reparse points (OneDrive and
+    /// similar cloud folders) are let through.
+    #[test]
+    fn a_junction_in_the_destination_is_still_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let junction = root.path().join("linked");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(outside.path())
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "mklink /J failed: {made:?}");
+
+        let error = safe_destination(root.path(), Path::new("linked/clip.mov")).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(safe_destination(root.path(), Path::new("plain/clip.mov")).is_ok());
+    }
 }

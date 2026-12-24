@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -53,28 +54,44 @@ pub fn resolve_duplicate(
     Ok(DuplicateAction::Rename(next_available_name(dest_path)))
 }
 
+/// `name.ext` -> `name <counter>.ext`, in the same folder.
+fn numbered_name(path: &Path, counter: u32) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let name = match path.extension() {
+        Some(ext) => format!("{stem} {counter}.{}", ext.to_string_lossy()),
+        None => format!("{stem} {counter}"),
+    };
+    path.with_file_name(name)
+}
+
 /// Finds the first `name 2.ext`, `name 3.ext`, ... that doesn't already exist.
 pub(crate) fn next_available_name(path: &Path) -> PathBuf {
-    let parent = path.parent().unwrap_or_else(|| Path::new(""));
-    let stem = path
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
-    let ext = path.extension().map(|e| e.to_string_lossy().into_owned());
-
     let mut counter = 2u32;
     loop {
-        let candidate_name = match &ext {
-            Some(ext) => format!("{stem} {counter}.{ext}"),
-            None => format!("{stem} {counter}"),
-        };
-        let candidate = parent.join(candidate_name);
+        let candidate = numbered_name(path, counter);
         if !candidate.exists() {
             return candidate;
         }
         counter += 1;
     }
+}
+
+/// Key for "has this job already used this destination name": lowercased,
+/// since Windows and default macOS volumes are case-insensitive.
+pub(crate) fn name_key(relative: &Path) -> String {
+    relative.to_string_lossy().to_lowercase()
+}
+
+/// Returns `relative`, or its first `name 2.ext`, `name 3.ext`, ... that this
+/// job has not used yet, and records the result in `used`.
+pub(crate) fn claim_unique_name(relative: PathBuf, used: &mut HashSet<String>) -> PathBuf {
+    let mut candidate = relative.clone();
+    let mut counter = 2u32;
+    while !used.insert(name_key(&candidate)) {
+        candidate = numbered_name(&relative, counter);
+        counter += 1;
+    }
+    candidate
 }
 
 #[cfg(test)]

@@ -113,7 +113,7 @@ pub fn render_mhl(
                 writer
                     .create_element("hash")
                     .write_inner_content(|writer| {
-                        write_text_element(writer, "file", &entry.relative_path)?;
+                        write_text_element(writer, "file", &portable_path(&entry.relative_path))?;
                         write_text_element(writer, "size", &entry.size.to_string())?;
                         write_text_element(
                             writer,
@@ -144,6 +144,16 @@ pub fn render_mhl(
     format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{body}\n")
 }
 
+/// MHL paths use `/`, so a manifest written on Windows still verifies on
+/// macOS. Only Windows rewrites: elsewhere `\` is a legal file-name character.
+fn portable_path(relative_path: &str) -> String {
+    if cfg!(windows) {
+        relative_path.replace('\\', "/")
+    } else {
+        relative_path.to_string()
+    }
+}
+
 /// OffShoot's "Also create an MHL for each file" -- one small single-entry
 /// MHL per copied file, written next to that file (the common per-clip
 /// sidecar convention), in addition to the one combined MHL [`write_mhl`]
@@ -162,7 +172,11 @@ pub fn write_per_file_mhls(
             continue;
         };
         let mhl_path = parent.join(format!("{}.mhl", file_name.to_string_lossy()));
-        let xml = render_mhl(std::slice::from_ref(entry), started_at, finished_at);
+        // An MHL is verified against its own folder, so the sidecar names the
+        // file relative to itself, not to the destination root.
+        let mut entry = entry.clone();
+        entry.relative_path = file_name.to_string_lossy().into_owned();
+        let xml = render_mhl(std::slice::from_ref(&entry), started_at, finished_at);
         if crate::atomic_file::write_atomic(&mhl_path, xml.as_bytes()).is_ok() {
             written.push(mhl_path);
         }
@@ -219,6 +233,7 @@ fn algorithm_for_hash_tag(tag: &str) -> Option<ChecksumAlgorithm> {
         "xxh128" => Some(ChecksumAlgorithm::Xxh128),
         "md5" => Some(ChecksumAlgorithm::Md5),
         "sha1" => Some(ChecksumAlgorithm::Sha1),
+        "c4" => Some(ChecksumAlgorithm::C4),
         _ => None,
     }
 }
@@ -319,9 +334,11 @@ pub fn parse_mhl(xml: &str) -> quick_xml::Result<Vec<ParsedMhlEntry>> {
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 if name == "hash" {
                     in_hash = false;
-                    if let (Some(relative_path), Some(size), Some(modified)) =
-                        (file.take(), size.take(), modified.take())
-                    {
+                    // The date is optional in other tools' MHLs. Without it the
+                    // entry is still verified by size and hash; the epoch only
+                    // stops its checksum being reused for a "unchanged" file.
+                    let modified = modified.take().unwrap_or(SystemTime::UNIX_EPOCH);
+                    if let (Some(relative_path), Some(size)) = (file.take(), size.take()) {
                         entries.push(ParsedMhlEntry {
                             relative_path,
                             size,
@@ -748,6 +765,20 @@ pub fn verify_mhls_in_folder(folder: &Path) -> io::Result<Vec<MhlVerifyReport>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_written_hash_tag_is_read_back_as_its_algorithm() {
+        for algorithm in [
+            ChecksumAlgorithm::Xxh64,
+            ChecksumAlgorithm::Xxh3,
+            ChecksumAlgorithm::Xxh128,
+            ChecksumAlgorithm::Md5,
+            ChecksumAlgorithm::Sha1,
+            ChecksumAlgorithm::C4,
+        ] {
+            assert_eq!(algorithm_for_hash_tag(hash_tag(algorithm)), Some(algorithm));
+        }
+    }
     use std::time::Duration;
 
     fn sample_entry() -> MhlFileEntry {
@@ -1008,7 +1039,11 @@ mod tests {
         assert_eq!(written.len(), 1);
         assert_eq!(written[0], dir.path().join("CLIP").join("C0001.MP4.mhl"));
         let contents = fs::read_to_string(&written[0]).unwrap();
-        assert!(contents.contains("CLIP/C0001.MP4"));
+        assert_eq!(
+            parse_mhl(&contents).unwrap()[0].relative_path,
+            "C0001.MP4",
+            "the sidecar sits next to its file, so verify looks for it there"
+        );
     }
 
     #[test]
@@ -1023,6 +1058,28 @@ mod tests {
         assert_eq!(parsed[0].modified, sample_entry().modified);
         assert_eq!(parsed[0].checksum.as_deref(), Some("0ea03b369a463d9d"));
         assert_eq!(parsed[0].algorithm, Some(ChecksumAlgorithm::Xxh64));
+    }
+
+    #[test]
+    fn parse_mhl_keeps_an_entry_that_has_no_modification_date() {
+        let xml = "<hashlist><hash><file>clip.mov</file><size>7</size>\
+                   <md5>abc</md5></hash></hashlist>";
+
+        let parsed = parse_mhl(xml).unwrap();
+
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].relative_path, "clip.mov");
+        assert_eq!(parsed[0].checksum.as_deref(), Some("abc"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rendered_mhl_uses_forward_slashes() {
+        let mut entry = sample_entry();
+        entry.relative_path = "CLIP\\C0001.MP4".to_string();
+        let xml = render_mhl(&[entry], SystemTime::UNIX_EPOCH, SystemTime::UNIX_EPOCH);
+
+        assert_eq!(parse_mhl(&xml).unwrap()[0].relative_path, "CLIP/C0001.MP4");
     }
 
     #[test]
@@ -1310,6 +1367,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "writes to a real F: drive that only exists on the maintainer's machine"]
     fn real_repair_smoke_uses_auto_save_source_and_restores_a_corrupt_copy() {
         let source_root = PathBuf::from(r"F:\Adobe Premiere Pro Auto-Save");
         let source_name = "AD--9d8890ef-c5ad-f899-d794-64788ed9c875-2026-05-29_14-11-38.prproj";

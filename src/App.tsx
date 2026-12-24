@@ -28,7 +28,7 @@ import { useMediaStore } from "./state/mediaStore";
 import { useOrganizeStore } from "./state/organizeStore";
 import { useTransferLogStore } from "./state/transferLogStore";
 import { useExplorerActionStore } from "./state/explorerActionStore";
-import { DisksPanel } from "./components/DisksPanel";
+import { DisksPanel, isDiskBusy } from "./components/DisksPanel";
 import { ElementsReviewPanel } from "./components/ElementsReviewPanel";
 import { EndpointList } from "./components/EndpointList";
 import { TransfersPanel } from "./components/TransfersPanel";
@@ -138,7 +138,6 @@ function App() {
 
   const verificationMode = useSettingsStore((s) => s.verificationMode);
   const checksumAlgorithm = useSettingsStore((s) => s.checksumAlgorithm);
-  const desktopNotifications = useSettingsStore((s) => s.desktopNotifications);
   const moveSameVolume = useSettingsStore((s) => s.moveSameVolume);
   const legacyChecksumEnabled = useSettingsStore((s) => s.legacyChecksumEnabled);
   const legacyChecksumAlgorithm = useSettingsStore((s) => s.legacyChecksumAlgorithm);
@@ -288,13 +287,29 @@ function App() {
     return () => unlisten?.();
   }, [setDisks, setEndpoints, setGroups, setJobs]);
 
+  // Auto Source adds a matching disk once, when it appears (or when the
+  // pattern changes) -- not on every disk refresh, which would put back a
+  // source the user just removed.
+  const autoSourced = useRef({ pattern: "", ids: new Set<string>() });
   useEffect(() => {
-    if (!autoSourceEnabled) return;
-    for (const disk of disks) {
-      if (disk.isRemovable && wildcardMatches(disk.name, autoSourcePattern)) addSource(disk.id);
+    if (!autoSourceEnabled) {
+      autoSourced.current.ids = new Set();
+      return;
     }
+    const previous =
+      autoSourced.current.pattern === autoSourcePattern ? autoSourced.current.ids : new Set<string>();
+    const ids = new Set<string>();
+    for (const disk of disks) {
+      if (!disk.isRemovable || !wildcardMatches(disk.name, autoSourcePattern)) continue;
+      ids.add(disk.id);
+      if (!previous.has(disk.id)) addSource(disk.id);
+    }
+    autoSourced.current = { pattern: autoSourcePattern, ids };
   }, [addSource, autoSourceEnabled, autoSourcePattern, disks]);
 
+  // Settings are read at event time, not captured: re-registering all eight
+  // listeners on a settings change left a gap where an event could be missed
+  // or handled twice.
   useEffect(() => {
     function handleGroupJobAdded(payload: GroupJobAddedEventPayload) {
       addJobToGroup(payload.groupId, payload.jobId);
@@ -307,8 +322,8 @@ function App() {
         sourcePath: payload.source,
         selectedPaths: payload.selectedPaths,
         destinationPath: payload.destination,
-        verificationMode,
-        checksumAlgorithm,
+        verificationMode: useSettingsStore.getState().verificationMode,
+        checksumAlgorithm: useSettingsStore.getState().checksumAlgorithm,
         status: "queued",
         currentFile: "",
         bytesCopied: 0,
@@ -346,7 +361,7 @@ function App() {
       // case this call ever races the write.
       refreshTransferLogs();
 
-      if (desktopNotifications) {
+      if (useSettingsStore.getState().desktopNotifications) {
         const job = useTransfersStore.getState().jobs[payload.jobId];
         const label = job ? `${job.sourceLabel} → ${job.destinationLabel}` : payload.jobId;
         if (payload.failedFiles.length > 0) {
@@ -370,7 +385,7 @@ function App() {
 
     function handleCopyCancelled(payload: Parameters<typeof applyCancelled>[0]) {
       applyCancelled(payload);
-      if (desktopNotifications) {
+      if (useSettingsStore.getState().desktopNotifications) {
         const job = useTransfersStore.getState().jobs[payload.jobId];
         const label = job ? `${job.sourceLabel} → ${job.destinationLabel}` : payload.jobId;
         notifyTransfer("Đã hủy lượt truyền", label);
@@ -401,10 +416,7 @@ function App() {
     addJobToGroup,
     addMediaEntry,
     completeMediaScan,
-    verificationMode,
-    checksumAlgorithm,
     refreshTransferLogs,
-    desktopNotifications,
   ]);
 
   useEffect(() => {
@@ -436,14 +448,16 @@ function App() {
         return normalizedSource === mount || normalizedSource.startsWith(`${mount}/`);
       });
       if (!disk) continue;
+      // Another group may still be reading or writing this disk; the effect
+      // runs again when its jobs change.
+      if (isDiskBusy(disk, Object.values(jobs))) continue;
       autoEjectedGroups.current.add(group.id);
       const testEject = (window as Window & { __OFFLOADKIT_TEST_EJECT__?: (mount: string) => void })
         .__OFFLOADKIT_TEST_EJECT__;
       const eject = testEject ? Promise.resolve(testEject(disk.mountPoint)) : ejectDisk(disk.mountPoint);
-      eject.catch((error) => {
-        autoEjectedGroups.current.delete(group.id);
-        console.error(error);
-      });
+      // One attempt only: retrying on every later change could hit a
+      // different card mounted at the same letter.
+      eject.catch((error) => console.error(error));
     }
   }, [autoEjectEnabled, disks, groups, jobs]);
 

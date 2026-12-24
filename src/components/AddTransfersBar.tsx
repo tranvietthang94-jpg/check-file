@@ -39,15 +39,19 @@ export function AddTransfersBar({
   const [submitting, setSubmitting] = useState(false);
   const verificationMode = useSettingsStore((s) => s.verificationMode);
 
-  if (sources.length === 0 || destinations.length === 0) return null;
-
-  const count = mode === "parallel" ? sources.length * destinations.length : sources.length;
   // Move only makes unambiguous sense with exactly one Destination (more,
   // and every destination reads the same source independently, so there's
   // no single point where deleting it wouldn't race another read), and
-  // requires an actual hash comparison -- Transfer mode's size-only check
+  // requires the destination to be read back and compared -- anything less
   // isn't proof enough to delete the only remaining copy of a file.
-  const moveEligible = destinations.length === 1 && verificationMode !== "transfer";
+  const moveEligible = destinations.length === 1 && verificationMode === "sourceAndDestination";
+  // Deleting the source is opt-in every time: once Move stops being possible
+  // the tick is dropped, so it can't silently come back when it is again.
+  if (moveAfterTransfer && !moveEligible) setMoveAfterTransfer(false);
+
+  if (sources.length === 0 || destinations.length === 0) return null;
+
+  const count = mode === "parallel" ? sources.length * destinations.length : sources.length;
 
   return (
     <div data-testid="add-transfers-bar" className="fixed inset-x-0 bottom-0 z-40 flex items-center justify-between gap-4 border-t border-neutral-800 bg-neutral-900/95 px-6 py-3 backdrop-blur">
@@ -61,7 +65,7 @@ export function AddTransfersBar({
       <div className="flex flex-1 items-center justify-center gap-4">
         {mode === "cascade" && (
           <span
-            className="hidden max-w-xs truncate text-[10px] text-neutral-500 sm:block"
+            className="hidden max-w-xs truncate text-[11px] text-neutral-500 sm:block"
             title="Kéo các dòng trong danh sách Đích để sắp lại thứ tự chuỗi này"
           >
             {destinations.map((d) => endpointLabel(d, disks)).join(" → ")}
@@ -77,6 +81,7 @@ export function AddTransfersBar({
             setSubmitting(true);
             try {
               await onAdd(mode, moveAfterTransfer && moveEligible);
+              setMoveAfterTransfer(false);
             } finally {
               setSubmitting(false);
             }
@@ -113,7 +118,7 @@ export function AddTransfersBar({
           title={
             moveEligible
               ? "Xóa từng nguồn sau khi bản sao được xác nhận an toàn"
-              : "Chỉ khả dụng khi có đúng 1 Đích và chế độ xác minh là Nguồn/Nguồn & Đích"
+              : "Chỉ khả dụng khi có đúng 1 Đích và chế độ xác minh là Nguồn & Đích"
           }
         />
       </div>
