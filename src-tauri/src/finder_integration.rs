@@ -953,7 +953,8 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
             for _ in 0..100 {
-                if recorded.is_file() {
+                // The shell creates the file before it writes the arguments.
+                if std::fs::metadata(&recorded).is_ok_and(|file| file.len() > 0) {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
