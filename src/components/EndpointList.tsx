@@ -173,6 +173,11 @@ export function EndpointList({
       setDropMessage(planned.message);
       return;
     }
+    if (planned.kind === "source-disks") {
+      planned.diskIds.forEach(addSource);
+      setDropMessage(null);
+      return;
+    }
     const result =
       planned.kind === "source-path"
         ? addSourcePath(planned.path)
@@ -346,12 +351,11 @@ export function EndpointList({
         setExplorerAdorner(null);
       }}
       onDrop={(e) => {
-        const planned = pathDrop ? planExplorerDrop(pathDrop, e.dataTransfer) : null;
-        if (planned) {
+        if (pathDrop && isExplorerFileDrag(e.dataTransfer)) {
           e.preventDefault();
           setDragOver(false);
           setExplorerAdorner(null);
-          applyExplorerDrop(planned);
+          void planExplorerDrop(pathDrop, e.dataTransfer, disks).then(applyExplorerDrop);
           return;
         }
         if (!onDropDisk) return;

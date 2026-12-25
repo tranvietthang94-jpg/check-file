@@ -8,6 +8,7 @@ mod disks;
 mod eject;
 pub mod explorer_integration;
 mod fanout;
+mod file_drop;
 pub mod finder_integration;
 mod media_scan;
 mod metadata;
@@ -48,6 +49,10 @@ pub fn run() {
         .setup(|app| {
             explorer_integration::spawn_explorer_worker(app.handle().clone(), launches);
             disks::start_watcher(app.handle().clone());
+            #[cfg(windows)]
+            if let Some(window) = tauri::Manager::get_webview_window(app, "main") {
+                file_drop::answer_dropped_files(&window)?;
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -78,6 +83,7 @@ pub fn run() {
             commands::plan_mhl_repair,
             commands::repair_mhl_entry,
             commands::verify_mhls_in_folder,
+            file_drop::dropped_paths,
             explorer_integration::explorer_frontend_ready,
             explorer_integration::acknowledge_explorer_request,
             explorer_integration::install_explorer_integration,

@@ -1619,11 +1619,14 @@ mod native_file_drop {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) use native_file_drop::read_drag_paths;
+
+#[cfg(target_os = "macos")]
 mod native_file_drop {
     use objc2::rc::Retained;
     use objc2::runtime::ProtocolObject;
     use objc2::ClassType;
-    use objc2_app_kit::{NSPasteboard, NSPasteboardWriting};
+    use objc2_app_kit::{NSPasteboard, NSPasteboardNameDrag, NSPasteboardWriting};
     use objc2_foundation::{NSArray, NSURL};
     use std::io;
     use std::path::PathBuf;
@@ -1636,6 +1639,13 @@ mod native_file_drop {
 
     pub fn read_paths() -> io::Result<Vec<PathBuf>> {
         read_paths_from(&NSPasteboard::generalPasteboard())
+    }
+
+    /// Finder's files stay on this pasteboard after the drop, until the next drag.
+    pub fn read_drag_paths() -> io::Result<Vec<PathBuf>> {
+        read_paths_from(&NSPasteboard::pasteboardWithName(unsafe {
+            NSPasteboardNameDrag
+        }))
     }
 
     pub(super) fn write_paths_to(pasteboard: &NSPasteboard, paths: &[PathBuf]) -> io::Result<()> {

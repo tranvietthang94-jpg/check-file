@@ -1,14 +1,16 @@
+import type { DiskInfo } from "../types/disk";
+import { normalizeWindowsPath } from "../state/disksStore";
 import { DISK_DRAG_MIME, ENDPOINT_REMOVE_MIME, ENDPOINT_REORDER_MIME } from "./dragTypes";
+import { droppedFilePaths } from "./tauri";
 
 export type ExplorerDropPlan =
   | { kind: "source-path"; path: string }
+  | { kind: "source-disks"; diskIds: string[] }
   | { kind: "source-selection"; root: string; paths: string[] }
   | { kind: "destination-path"; path: string }
   | { kind: "error"; message: string };
 
-/** Real file drags carry no path here: the webview hides it, and Tauri's native
- * drop event needs `dragDropEnabled`, which would break the app's own HTML5
- * disk drags on Windows. So point to the ways that do work. */
+/** Some drags have no file on disk, such as a photo dragged out of a browser. */
 const UNREADABLE_DROP =
   "Không đọc được đường dẫn của mục vừa thả. Hãy dùng nút “+” ở cột còn trống, mục “Thư mục Nguồn/Đích” trong menu của ổ đĩa, hoặc menu chuột phải trong Explorer/Finder.";
 
@@ -24,20 +26,31 @@ export function isExplorerFileDrag(transfer: DataTransfer): boolean {
   return types.includes("Files") || types.includes("text/uri-list");
 }
 
-export function planExplorerDrop(role: "source" | "destination", transfer: DataTransfer): ExplorerDropPlan | null {
-  if (!isExplorerFileDrag(transfer)) return null;
-  const paths = pathsFromDataTransfer(transfer);
+export async function planExplorerDrop(
+  role: "source" | "destination",
+  transfer: DataTransfer,
+  disks: DiskInfo[] = [],
+): Promise<ExplorerDropPlan> {
+  // Everything is read from `transfer` before the first await: the browser empties it then.
+  const { fileCount, directoryCount } = entryKinds(transfer);
+  let paths = pathsFromDataTransfer(transfer);
+  if (paths.length === 0) paths = await droppedFilePaths(transfer.files).catch(() => []);
   if (paths.length === 0) {
     return { kind: "error", message: UNREADABLE_DROP };
   }
-  const { fileCount, directoryCount } = entryKinds(transfer);
   if (role === "destination") {
     if (paths.length !== 1 || (fileCount > 0 && directoryCount === 0)) {
       return { kind: "error", message: "Đích phải là một thư mục. Hãy thả đúng một thư mục." };
     }
     return { kind: "destination-path", path: paths[0] };
   }
-  if (paths.length === 1) return { kind: "source-path", path: paths[0] };
+  if (paths.length === 1 && fileCount === 0) return { kind: "source-path", path: paths[0] };
+  // Cards dropped together are one Source each, as from the Explorer menu.
+  const diskIds = paths.flatMap(
+    (path) =>
+      disks.find((d) => normalizeWindowsPath(d.mountPoint) === normalizeWindowsPath(path))?.id ?? [],
+  );
+  if (diskIds.length === paths.length) return { kind: "source-disks", diskIds };
   const root = commonParent(paths);
   if (!root) {
     return { kind: "error", message: "Các mục đã thả không nằm trong cùng một thư mục." };

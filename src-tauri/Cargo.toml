@@ -40,6 +40,9 @@ quick-xml = "0.41"
 [target.'cfg(windows)'.dependencies]
 tauri-plugin-single-instance = "2"
 winreg = "0.55"
+# Same versions as wry, whose webview objects file_drop.rs uses.
+webview2-com = "0.38"
+windows-core = "0.61"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tauri-plugin-single-instance = "2"

@@ -374,7 +374,7 @@ test("auto labels survive a click without typing, skip hand-typed numbers and fo
 });
 
 test("a drop without readable paths points to what works, and macOS file URLs stay POSIX", async ({ page }) => {
-  await openDisks(page);
+  await openDisks(page, { dropped_paths: { __error: "no local file URLs" } });
   await page.getByTestId("sources-drop-zone").evaluate((target) => {
     const transfer = new DataTransfer();
     transfer.items.add(new File(["x"], "A001.mov"));
@@ -389,12 +389,12 @@ test("a drop without readable paths points to what works, and macOS file URLs st
       transfer.setData("text/uri-list", uris.join("\r\n"));
       return planExplorerDrop("source", transfer);
     };
-    return [
+    return Promise.all([
       plan(["file:///Volumes/CARD%20A/DCIM"]),
       plan(["file:///Volumes/CARD/a.mov", "file://localhost/Volumes/CARD/b.mov"]),
       plan(["file://nas/media/Day%201"]),
       plan(["file:///F:/Footage"]),
-    ];
+    ]);
   });
   expect(plans).toEqual([
     { kind: "source-path", path: "/Volumes/CARD A/DCIM" },
@@ -402,6 +402,66 @@ test("a drop without readable paths points to what works, and macOS file URLs st
     { kind: "source-path", path: "\\\\nas\\media\\Day 1" },
     { kind: "source-path", path: "F:\\Footage" },
   ]);
+});
+
+/** Drops one real file; `kind` is what the browser reports it as. */
+function dropFile(page: Page, testId: string, kind: "file" | "folder") {
+  return page.getByTestId(testId).evaluate((target, isFile) => {
+    const transfer = new DataTransfer();
+    transfer.items.add(new File(["x"], "A001"));
+    DataTransferItem.prototype.webkitGetAsEntry = () =>
+      ({ isFile, isDirectory: !isFile }) as FileSystemEntry;
+    target.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: transfer }));
+  }, kind === "file");
+}
+
+test("files dropped from Finder use the paths the backend reads", async ({ page }) => {
+  await openDisks(page, { dropped_paths: ["/Volumes/CARD/DCIM"] });
+  await dropFile(page, "sources-drop-zone", "folder");
+  await expect.poll(async () => (await endpoints(page)).sources).toMatchObject([{ path: "/Volumes/CARD/DCIM" }]);
+
+  // One loose file is a selection in its folder, not a source folder itself.
+  await setReply(page, "dropped_paths", ["/Volumes/CARD/clip.mov"]);
+  await dropFile(page, "sources-drop-zone", "file");
+  await expect
+    .poll(async () => (await endpoints(page)).sources[1])
+    .toMatchObject({ path: "/Volumes/CARD", selectedPaths: ["/Volumes/CARD/clip.mov"] });
+
+  await dropFile(page, "destinations-drop-zone", "file");
+  await expect(page.getByTestId("explorer-drop-message")).toContainText("Đích phải là một thư mục");
+});
+
+test("files dropped from Explorer are handed to WebView2 for their paths", async ({ page }) => {
+  await page.addInitScript(() => {
+    const host = Object.assign(new EventTarget(), {
+      postMessageWithAdditionalObjects: (message: unknown, files: FileList) => {
+        // The backend never sees a message that is not a string.
+        if (typeof message !== "string") return;
+        const droppedPaths = files.length === 1 ? ["D:\\", "E:\\"] : [];
+        host.dispatchEvent(new MessageEvent("message", { data: { droppedPaths } }));
+      },
+    });
+    Object.defineProperty(window, "chrome", { value: { webview: host } });
+  });
+  await openDisks(page);
+  await dropFile(page, "sources-drop-zone", "folder");
+  // Two whole cards become one Source each.
+  await expect.poll(async () => (await endpoints(page)).sources.map((s) => s.diskId)).toEqual(["D:", "E:"]);
+  expect(await callsTo(page, "dropped_paths")).toHaveLength(0);
+});
+
+test("a file dropped outside the drop zones never opens in place of the app", async ({ page }) => {
+  await openDisks(page);
+  const blocked = await page.evaluate(() =>
+    ["dragover", "drop"].map((type) => {
+      const transfer = new DataTransfer();
+      transfer.items.add(new File(["x"], "A001.mov"));
+      return !document.body.dispatchEvent(
+        new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer }),
+      );
+    }),
+  );
+  expect(blocked).toEqual([true, true]);
 });
 
 test("deleting a preset asks first and shows why it failed", async ({ page }) => {

@@ -48,7 +48,7 @@ import { ArrowLeftRight, ChevronDown, HardDrive, History, Info, Menu, FileText, 
 import { pathLabel, formatBytes } from "./lib/format";
 import { notifyTransfer } from "./lib/notify";
 import { ensureExplorerMenu } from "./lib/explorerMenu";
-import { blockBrowserReload } from "./lib/browserGuards";
+import { blockBrowserReload, blockStrayFileDrops } from "./lib/browserGuards";
 import type { DiskInfo, Endpoint } from "./types/disk";
 import type { TransferJob } from "./types/job";
 import type { GroupJobAddedEventPayload, TransferGroup, TransferGroupMode } from "./types/transferGroup";
@@ -219,6 +219,7 @@ function App() {
   // A reload would lose every running job from view: jobs live only in memory,
   // so the copy would go on with no way to see or cancel it.
   useEffect(() => (import.meta.env.PROD ? blockBrowserReload() : undefined), []);
+  useEffect(blockStrayFileDrops, []);
 
   useEffect(() => {
     let disposed = false;

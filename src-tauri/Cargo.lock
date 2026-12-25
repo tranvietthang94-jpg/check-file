@@ -2425,6 +2425,8 @@ dependencies = [
  "tempfile",
  "uuid",
  "walkdir",
+ "webview2-com",
+ "windows-core 0.61.2",
  "winreg",
  "xxhash-rust",
 ]

@@ -126,6 +126,32 @@ function hasTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+interface WebView2Host {
+  postMessageWithAdditionalObjects?: (message: string, objects: ArrayLike<object>) => void;
+  addEventListener: (type: "message", listener: (event: MessageEvent) => void) => void;
+  removeEventListener: (type: "message", listener: (event: MessageEvent) => void) => void;
+}
+
+/** The real paths of files just dropped from Explorer or Finder. The page cannot
+ * see them, so on Windows it hands the files to `file_drop.rs`, which replies
+ * with their paths; on macOS the backend reads the system's drag pasteboard. */
+export function droppedFilePaths(files: FileList): Promise<string[]> {
+  const host = (window as Window & { chrome?: { webview?: WebView2Host } }).chrome?.webview;
+  if (!host?.postMessageWithAdditionalObjects) return invoke<string[]>("dropped_paths");
+  if (files.length === 0) return Promise.resolve([]);
+  return new Promise((resolve) => {
+    const onMessage = (event: MessageEvent) => {
+      if (!event.data?.droppedPaths) return;
+      host.removeEventListener("message", onMessage);
+      resolve(event.data.droppedPaths);
+    };
+    host.addEventListener("message", onMessage);
+    // Must be a string: Tauri's own handler runs first and fails on anything
+    // else, and then ours is never called. It logs a harmless JSON error.
+    host.postMessageWithAdditionalObjects?.("dropped-files", files);
+  });
+}
+
 /** Asks before a destructive action. The dialog plugin replaces `window.confirm`
  * with an async function, so inside Tauri `if (window.confirm(...))` is always true. */
 export async function confirmAction(message: string): Promise<boolean> {
