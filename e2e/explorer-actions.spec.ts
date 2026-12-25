@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 test.describe("path-based endpoint store", () => {
   test.beforeEach(async ({ page }) => {
@@ -74,6 +74,89 @@ test.describe("path-based endpoint store", () => {
     const card = page.getByTestId("destination-endpoint-card");
     await expect(card).toHaveCount(1);
     await expect(card.getByTitle("Tháo")).toHaveCount(0);
+  });
+});
+
+test.describe("Explorer menu registration", () => {
+  // Stands in for the registry: the page sees a desktop runtime whose Explorer
+  // commands only change this object.
+  async function openWithMenu(
+    page: Page,
+    menu: { installed: boolean; healthy: boolean },
+    flags: string[] = [],
+  ) {
+    await page.goto("/");
+    await page.evaluate(
+      ({ menu, flags }) => {
+        localStorage.clear();
+        flags.forEach((flag) => localStorage.setItem(flag, "1"));
+        const calls: string[] = [];
+        const status = () => ({ ...menu, matchingCommands: 9, message: null });
+        Object.assign(window, {
+          __TEST_CALLS__: calls,
+          __TAURI_INTERNALS__: {
+            invoke: async (command: string) => {
+              calls.push(command);
+              if (command === "install_explorer_integration") menu = { installed: true, healthy: true };
+              if (command === "uninstall_explorer_integration") menu = { installed: false, healthy: false };
+              return status();
+            },
+          },
+        });
+      },
+      { menu, flags },
+    );
+  }
+
+  async function installsOnLaunch(page: Page) {
+    return page.evaluate(async () => {
+      const calls = (window as Window & { __TEST_CALLS__?: string[] }).__TEST_CALLS__!;
+      calls.length = 0;
+      const { ensureExplorerMenu } = await import("/src/lib/explorerMenu.ts");
+      await ensureExplorerMenu();
+      return calls.filter((command) => command === "install_explorer_integration").length;
+    });
+  }
+
+  const v1 = "offloadkit-explorer-auto-installed-v1";
+  const v2 = "offloadkit-explorer-auto-installed-v2";
+  const none = { installed: false, healthy: false };
+  const stale = { installed: true, healthy: false };
+
+  test("is added on first launch and left alone while healthy", async ({ page }) => {
+    await openWithMenu(page, none);
+    expect(await installsOnLaunch(page)).toBe(1);
+    expect(await installsOnLaunch(page)).toBe(0);
+  });
+
+  test("an older menu is upgraded, and one turned off before the upgrade stays off", async ({ page }) => {
+    await openWithMenu(page, stale, [v1]);
+    expect(await installsOnLaunch(page)).toBe(1);
+
+    await openWithMenu(page, none, [v1]);
+    expect(await installsOnLaunch(page)).toBe(0);
+    expect(await installsOnLaunch(page)).toBe(0);
+  });
+
+  test("comes back after the uninstaller removed it during a manual upgrade", async ({ page }) => {
+    await openWithMenu(page, none, [v1, v2]);
+    expect(await installsOnLaunch(page)).toBe(1);
+  });
+
+  test("Preferences shows a stale menu as on, and turning it off is remembered", async ({ page }) => {
+    await openWithMenu(page, stale, [v1, v2]);
+    await page.keyboard.press("Control+,");
+    const toggle = page.getByRole("checkbox", { name: "Bật menu chuột phải OffloadKit" });
+    await expect(toggle).toBeChecked();
+    await expect(page.getByText("Tắt rồi bật lại để cài lại")).toBeVisible();
+
+    await toggle.click();
+    await expect(toggle).not.toBeChecked();
+    expect(await installsOnLaunch(page)).toBe(0);
+
+    await toggle.click();
+    await expect(toggle).toBeChecked();
+    await expect(page.getByText("Tắt rồi bật lại để cài lại")).toHaveCount(0);
   });
 });
 

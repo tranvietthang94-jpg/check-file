@@ -10,6 +10,8 @@ import { NetworkDriveDialog } from "./NetworkDriveDialog";
 import {
   ArrowRightLeft,
   ArrowUpFromLine,
+  ChevronDown,
+  ChevronUp,
   CircleOff,
   ExternalLink,
   FolderInput,
@@ -26,7 +28,7 @@ import { setDriveDragGhost } from "../lib/dragGhost";
 import { ejectDisk } from "../lib/tauri";
 import { formatCapacity, pathLabel } from "../lib/format";
 import { cn } from "../lib/cn";
-import { useDisksStore } from "../state/disksStore";
+import { diskForPath, useDisksStore } from "../state/disksStore";
 import { useMhlVerifyStore } from "../state/mhlVerifyStore";
 import { useTransfersStore } from "../state/transfersStore";
 import type { DiskInfo, Endpoint } from "../types/disk";
@@ -135,9 +137,11 @@ export function EndpointList({
     setLabelDraft(endpoint.label);
   }
 
-  function commitLabelEdit(diskId: string) {
+  function commitLabelEdit(endpoint: Endpoint) {
     setEditingLabelDiskId(null);
-    onLabelChange(diskId, labelDraft.trim());
+    // Clicking in and out is not an edit: it would freeze an auto label as manual.
+    if (labelDraft.trim() === endpoint.label) return;
+    onLabelChange(endpoint.id, labelDraft.trim());
   }
 
   async function chooseFolderPath(diskId: string, fallbackMountPoint?: string) {
@@ -150,18 +154,18 @@ export function EndpointList({
    * native folder picker directly (not tied to a disk card the user already
    * see) -- matched here by finding which recognized disk the chosen folder
    * lives under, then reusing the exact same `onDropDisk`+`onPathChange`
-   * calls a drag-and-drop already triggers. */
+   * calls a drag-and-drop already triggers. A folder on no listed disk (a
+   * network share) is added by path alone. */
   async function handleAddViaPicker() {
     if (!onDropDisk) return;
     const folder = await openFolderDialog({ directory: true });
     if (!folder || Array.isArray(folder)) return;
-    const normalized = folder.replace(/\\/g, "/").toLowerCase();
-    const disk = disks.find((d) =>
-      normalized.startsWith(d.mountPoint.replace(/\\/g, "/").toLowerCase()),
-    );
-    if (!disk) return;
-    onDropDisk(disk.id);
-    onPathChange(disk.id, folder);
+    const disk = diskForPath(folder, disks);
+    if (disk) {
+      onDropDisk(disk.id);
+      onPathChange(disk.id, folder);
+    } else if (pathDrop === "destination") addDestinationPath(folder);
+    else addSourcePath(folder);
   }
 
   function applyExplorerDrop(planned: ExplorerDropPlan) {
@@ -201,6 +205,7 @@ export function EndpointList({
 
   function buildMenuItems(endpoint: Endpoint, disk: DiskInfo | undefined): DiskContextMenuItem[] {
     const iconClass = "h-3.5 w-3.5";
+    const index = endpoints.indexOf(endpoint);
     const isSource = disk ? sources.some((source) => source.diskId === disk.id) : false;
     const isDestination = disk ? destinations.some((destination) => destination.diskId === disk.id) : false;
     const cascadeFrom = destinations.filter((destination) => destination.diskId !== disk?.id);
@@ -246,6 +251,22 @@ export function EndpointList({
           onSelect: () => disk && insertDestinationAfter(disk.id, destination.id),
         })),
       },
+      ...(onReorder
+        ? [
+            {
+              label: "Chuyển lên",
+              icon: <ChevronUp className={iconClass} />,
+              disabled: index === 0,
+              onSelect: () => onReorder(endpoint.id, endpoints[index - 1].id, "before"),
+            },
+            {
+              label: "Chuyển xuống",
+              icon: <ChevronDown className={iconClass} />,
+              disabled: index === endpoints.length - 1,
+              onSelect: () => onReorder(endpoint.id, endpoints[index + 1].id, "after"),
+            },
+          ]
+        : []),
       {
         label: "Xác minh",
         icon: <ShieldCheck className={iconClass} />,
@@ -445,9 +466,9 @@ export function EndpointList({
                     autoFocus
                     value={labelDraft}
                     onChange={(e) => setLabelDraft(e.currentTarget.value)}
-                    onBlur={() => commitLabelEdit(endpoint.id)}
+                    onBlur={() => commitLabelEdit(endpoint)}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter") commitLabelEdit(endpoint.id);
+                      if (e.key === "Enter") commitLabelEdit(endpoint);
                       if (e.key === "Escape") setEditingLabelDiskId(null);
                     }}
                     placeholder="Nhãn…"
@@ -489,6 +510,14 @@ export function EndpointList({
                       {endpoint.path}
                     </span>
                   )}
+                {endpoint.selectedPaths && (
+                  <span
+                    className="text-[11px] text-yellow-500"
+                    title={endpoint.selectedPaths.join("\n")}
+                  >
+                    Chỉ {endpoint.selectedPaths.length} mục đã chọn
+                  </span>
+                )}
                 {endpoint.diskId && ejectError[endpoint.diskId] && (
                   <p className="text-[11px] text-red-400">{ejectError[endpoint.diskId]}</p>
                 )}
@@ -497,7 +526,7 @@ export function EndpointList({
                 aria-label={`Thêm thao tác cho ${displayName}`}
                 title="Thêm thao tác"
                 icon={<MenuIcon className="h-3.5 w-3.5" />}
-                className="opacity-0 group-hover:opacity-100"
+                className="opacity-0 focus-visible:opacity-100 group-hover:opacity-100"
                 onClick={(e) => {
                   const rect = e.currentTarget.getBoundingClientRect();
                   setContextMenu({ x: rect.right - 200, y: rect.bottom + 4, endpointId: endpoint.id });

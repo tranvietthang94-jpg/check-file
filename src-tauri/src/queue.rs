@@ -47,6 +47,43 @@ fn can_admit(mode: QueueMode, active: &[ActiveJob], group_id: &str) -> bool {
 struct QueueState {
     mode: QueueMode,
     active: Vec<ActiveJob>,
+    /// Jobs still to be admitted, in the order they were added.
+    waiting: Vec<ActiveJob>,
+    /// The group that ran last, which Single Source finishes before moving on.
+    last_group: Option<String>,
+}
+
+impl QueueState {
+    fn enqueue(&mut self, job_id: &str, group_id: &str) {
+        if !self.waiting.iter().any(|job| job.job_id == job_id) {
+            self.waiting.push(ActiveJob {
+                job_id: job_id.to_string(),
+                group_id: group_id.to_string(),
+            });
+        }
+    }
+
+    /// The one waiting job that may start now: first in, first out, except
+    /// that Single Source lets the current source's own jobs go first (a
+    /// cascade adds its relays only after its first copy is done).
+    fn next(&self) -> Option<&str> {
+        let admissible = |job: &&ActiveJob| can_admit(self.mode, &self.active, &job.group_id);
+        let same_source = |job: &&ActiveJob| Some(&job.group_id) == self.last_group.as_ref();
+        (self.mode == QueueMode::SingleSource)
+            .then(|| self.waiting.iter().filter(admissible).find(same_source))
+            .flatten()
+            .or_else(|| self.waiting.iter().find(admissible))
+            .map(|job| job.job_id.as_str())
+    }
+
+    fn activate(&mut self, job_id: &str, group_id: &str) {
+        self.waiting.retain(|job| job.job_id != job_id);
+        self.last_group = Some(group_id.to_string());
+        self.active.push(ActiveJob {
+            job_id: job_id.to_string(),
+            group_id: group_id.to_string(),
+        });
+    }
 }
 
 /// Gates when a registered job's actual copy work may begin, based on the
@@ -68,6 +105,12 @@ impl JobQueue {
         self.condvar.notify_all();
     }
 
+    /// Takes a place in line. [`Self::wait_for_turn`] does this too; calling it
+    /// first, on the thread that creates the job, is what keeps jobs in order.
+    pub fn enqueue(&self, job_id: &str, group_id: &str) {
+        self.state.lock().unwrap().enqueue(job_id, group_id);
+    }
+
     /// Blocks the calling thread until `job_id` (part of `group_id`) is
     /// allowed to start, or until `cancel_flag` is set while still waiting.
     /// Returns `false` if it returned early due to cancellation -- callers
@@ -75,15 +118,18 @@ impl JobQueue {
     /// never admitted (never added to the active set).
     pub fn wait_for_turn(&self, job_id: &str, group_id: &str, cancel_flag: &AtomicBool) -> bool {
         let mut state = self.state.lock().unwrap();
+        state.enqueue(job_id, group_id);
         loop {
             if cancel_flag.load(Ordering::SeqCst) {
+                state.waiting.retain(|job| job.job_id != job_id);
+                // This job may have been the one everybody else waited for.
+                self.condvar.notify_all();
                 return false;
             }
-            if can_admit(state.mode, &state.active, group_id) {
-                state.active.push(ActiveJob {
-                    job_id: job_id.to_string(),
-                    group_id: group_id.to_string(),
-                });
+            if state.next() == Some(job_id) {
+                state.activate(job_id, group_id);
+                // The next in line may be allowed to run alongside.
+                self.condvar.notify_all();
                 return true;
             }
             state = self.condvar.wait(state).unwrap();
@@ -95,12 +141,16 @@ impl JobQueue {
     /// job is cancelled (so it notices its own flag promptly instead of
     /// only on the next unrelated wake-up).
     pub fn notify_all(&self) {
+        // Holding the lock closes the gap between a waiter checking its cancel
+        // flag and going to sleep, where a wake-up would be lost.
+        let _state = self.state.lock().unwrap();
         self.condvar.notify_all();
     }
 
     pub fn job_finished(&self, job_id: &str) {
         let mut state = self.state.lock().unwrap();
         state.active.retain(|j| j.job_id != job_id);
+        state.waiting.retain(|j| j.job_id != job_id);
         self.condvar.notify_all();
     }
 
@@ -117,10 +167,9 @@ impl JobQueue {
         if state.active.iter().any(|job| job.job_id == job_id) {
             return;
         }
-        state.active.push(ActiveJob {
-            job_id: job_id.to_string(),
-            group_id: group_id.to_string(),
-        });
+        state.activate(job_id, group_id);
+        // It no longer stands in line in front of others.
+        self.condvar.notify_all();
     }
 }
 
@@ -181,6 +230,47 @@ mod tests {
             can_admit(QueueMode::SingleDestination, &active, "g2"),
             "a different source may run concurrently"
         );
+    }
+
+    #[test]
+    fn jobs_run_in_the_order_they_were_added() {
+        let queue = JobQueue::default();
+        queue.set_mode(QueueMode::SingleTransfer);
+        for (id, group) in [("a", "g1"), ("b", "g2"), ("c", "g3")] {
+            queue.enqueue(id, group);
+        }
+        for (id, group) in [("a", "g1"), ("b", "g2"), ("c", "g3")] {
+            assert_eq!(queue.state.lock().unwrap().next(), Some(id));
+            assert!(queue.wait_for_turn(id, group, &AtomicBool::new(false)));
+            assert_eq!(queue.state.lock().unwrap().next(), None);
+            queue.job_finished(id);
+        }
+    }
+
+    #[test]
+    fn single_source_runs_a_late_relay_before_the_next_source() {
+        let queue = JobQueue::default();
+        queue.set_mode(QueueMode::SingleSource);
+        queue.enqueue("a1", "card-a");
+        queue.enqueue("b1", "card-b");
+        assert!(queue.wait_for_turn("a1", "card-a", &AtomicBool::new(false)));
+        // What a cascade does: hold the source's place, finish hop 1, add the
+        // relay, let go.
+        queue.force_admit("hold", "card-a");
+        queue.job_finished("a1");
+        assert_eq!(queue.state.lock().unwrap().next(), None);
+        queue.enqueue("a2", "card-a");
+        queue.job_finished("hold");
+        assert_eq!(queue.state.lock().unwrap().next(), Some("a2"));
+    }
+
+    #[test]
+    fn a_cancelled_waiter_leaves_the_line() {
+        let queue = JobQueue::default();
+        queue.enqueue("a", "g1");
+        queue.enqueue("b", "g2");
+        assert!(!queue.wait_for_turn("a", "g1", &AtomicBool::new(true)));
+        assert_eq!(queue.state.lock().unwrap().next(), Some("b"));
     }
 
     #[test]

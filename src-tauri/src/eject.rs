@@ -176,6 +176,12 @@ mod imp {
 }
 
 pub fn eject_disk(mount_point: &str) -> io::Result<()> {
+    if crate::disks::is_network_drive(mount_point) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Không thể tháo ổ mạng. Hãy dùng \"Ngắt ổ mạng\".",
+        ));
+    }
     imp::eject(mount_point)
 }
 

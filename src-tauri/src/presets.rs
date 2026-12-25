@@ -70,7 +70,7 @@ pub fn save_preset_to_dir(dir: &Path, preset: &Preset) -> io::Result<()> {
         ));
     }
     let json = serde_json::to_string_pretty(preset).map_err(|e| io::Error::other(e.to_string()))?;
-    fs::write(path, json)
+    crate::atomic_file::write_atomic(&path, json.as_bytes())
 }
 
 pub fn list_presets_from_dir(dir: &Path) -> io::Result<Vec<Preset>> {
@@ -177,6 +177,27 @@ mod tests {
         let loaded = list_presets_from_dir(dir.path()).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].checksum_algorithm, ChecksumAlgorithm::Md5);
+    }
+
+    #[test]
+    fn updating_a_preset_never_truncates_the_saved_file_in_place() {
+        use std::io::Read;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut preset = sample_preset("My Preset");
+        save_preset_to_dir(dir.path(), &preset).unwrap();
+        // An open handle still reads the old version only if the new one was
+        // written beside it and renamed into place. Windows refuses that rename
+        // while the handle is open, which keeps the old version just as well.
+        let mut before = fs::File::open(dir.path().join("My Preset.json")).unwrap();
+
+        preset.checksum_algorithm = ChecksumAlgorithm::Md5;
+        let _ = save_preset_to_dir(dir.path(), &preset);
+
+        let mut contents = String::new();
+        before.read_to_string(&mut contents).unwrap();
+        let old: Preset = serde_json::from_str(&contents).unwrap();
+        assert_eq!(old.checksum_algorithm, ChecksumAlgorithm::Xxh64);
     }
 
     #[test]

@@ -22,8 +22,6 @@ impl SourceSelection {
                 "source selection common root must be a directory",
             ));
         }
-        reject_linked_ancestors(&common_root)?;
-
         let selected_paths = normalize_selected_paths(selected_paths)?;
         for selected in &selected_paths {
             let relative = strip_prefix_platform(selected, &common_root).ok_or_else(|| {
@@ -36,6 +34,9 @@ impl SourceSelection {
                 )
             })?;
             validate_relative_path(relative)?;
+            // The root itself is trusted, as it is for a whole-folder source: it
+            // may well sit below a mounted volume or a redirected folder.
+            reject_links_between(selected, relative.components().count())?;
         }
 
         Ok(Self {
@@ -78,24 +79,6 @@ impl SourceSelection {
     pub fn selected_paths(&self) -> &[PathBuf] {
         &self.selected_paths
     }
-
-    pub fn rebase(&self, common_root: PathBuf) -> io::Result<Self> {
-        let selected_paths = self
-            .selected_paths
-            .iter()
-            .map(|selected| {
-                strip_prefix_platform(selected, &self.common_root)
-                    .map(|relative| common_root.join(relative))
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "selected path escaped its common root",
-                        )
-                    })
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-        Self::new(common_root, selected_paths)
-    }
 }
 
 fn normalize_selected_paths(paths: Vec<PathBuf>) -> io::Result<Vec<PathBuf>> {
@@ -120,7 +103,6 @@ fn normalize_selected_paths(paths: Vec<PathBuf>) -> io::Result<Vec<PathBuf>> {
                 ),
             ));
         }
-        reject_linked_ancestors(&path)?;
         if metadata.is_dir() {
             reject_links_below(&path)?;
         }
@@ -131,20 +113,22 @@ fn normalize_selected_paths(paths: Vec<PathBuf>) -> io::Result<Vec<PathBuf>> {
         }
     }
 
-    let mut normalized = Vec::new();
-    for (index, (path, canonical, _)) in inspected.iter().enumerate() {
-        let nested = inspected.iter().enumerate().any(
-            |(other_index, (_, other_canonical, other_is_dir))| {
-                index != other_index
-                    && *other_is_dir
-                    && canonical != other_canonical
-                    && path_starts_with(canonical, other_canonical)
-            },
-        );
-        if !nested {
-            normalized.push(path.clone());
-        }
-    }
+    // Only folders can contain another path; a cascade relay passes every
+    // file of the transfer, so files are not compared with each other.
+    let folders: Vec<&PathBuf> = inspected
+        .iter()
+        .filter(|(_, _, is_dir)| *is_dir)
+        .map(|(_, canonical, _)| canonical)
+        .collect();
+    let normalized = inspected
+        .iter()
+        .filter(|(_, canonical, _)| {
+            !folders
+                .iter()
+                .any(|folder| *folder != canonical && path_starts_with(canonical, folder))
+        })
+        .map(|(path, _, _)| path.clone())
+        .collect();
 
     Ok(normalized)
 }
@@ -203,8 +187,9 @@ fn reject_links_below(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn reject_linked_ancestors(path: &Path) -> io::Result<()> {
-    for ancestor in path.ancestors() {
+/// Checks `path` and the folders above it, `levels` steps in all.
+fn reject_links_between(path: &Path, levels: usize) -> io::Result<()> {
+    for ancestor in path.ancestors().take(levels) {
         let metadata = fs::symlink_metadata(ancestor)?;
         if metadata.file_type().is_symlink() {
             return Err(io::Error::new(

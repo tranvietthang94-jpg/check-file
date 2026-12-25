@@ -88,7 +88,6 @@ export function DisksPanel({ onVerifyRequested, onCollapse }: DisksPanelProps) {
   const [renameDraft, setRenameDraft] = useState("");
   const [renameError, setRenameError] = useState<Record<string, string>>({});
   const [networkDialog, setNetworkDialog] = useState<null | "map" | "disconnect">(null);
-  const contextMenuReturnFocusRef = useRef<HTMLElement | null>(null);
   const labelReturnFocusRef = useRef<Record<string, HTMLButtonElement | null>>({});
 
   // Renames the actual OS volume (Win32 SetVolumeLabelW / macOS `diskutil
@@ -288,11 +287,15 @@ export function DisksPanel({ onVerifyRequested, onCollapse }: DisksPanelProps) {
         disabled: busy || ejecting[disk.id],
       });
     }
-    items.push({
-      label: `Đổi tên ${disk.name}`,
-      icon: <Pencil className={iconClass} />,
-      onSelect: () => startRenamingVolume(disk),
-    });
+    // A mapped network drive is named after its share and has no volume label to change.
+    if (!disk.name.startsWith("\\\\")) {
+      items.push({
+        label: `Đổi tên ${disk.name}`,
+        icon: <Pencil className={iconClass} />,
+        onSelect: () => startRenamingVolume(disk),
+        disabled: busy,
+      });
+    }
     items.push({
       label: "Ẩn",
       icon: <EyeOff className={iconClass} />,
@@ -392,7 +395,6 @@ export function DisksPanel({ onVerifyRequested, onCollapse }: DisksPanelProps) {
               }}
               onContextMenu={(e) => {
                 e.preventDefault();
-                contextMenuReturnFocusRef.current = e.currentTarget;
                 setContextMenu({ x: e.clientX, y: e.clientY, diskId: disk.id });
               }}
               title="Kéo vào Nguồn/Đích, hoặc chuột phải để xem thêm thao tác"
@@ -403,7 +405,7 @@ export function DisksPanel({ onVerifyRequested, onCollapse }: DisksPanelProps) {
                   aria-label={`Thêm thao tác cho ${disk.name}`}
                   title="Thêm thao tác"
                   icon={<Menu className="h-3.5 w-3.5" />}
-                  className="absolute right-1 top-1 opacity-0 group-hover:opacity-100"
+                  className="absolute right-1 top-1 opacity-0 focus-visible:opacity-100 group-hover:opacity-100"
                   onClick={(e) => {
                     e.stopPropagation();
                     const rect = e.currentTarget.getBoundingClientRect();
@@ -487,10 +489,7 @@ export function DisksPanel({ onVerifyRequested, onCollapse }: DisksPanelProps) {
           x={contextMenu.x}
           y={contextMenu.y}
           items={buildMenuItems(contextMenuDisk)}
-          onClose={() => {
-            setContextMenu(null);
-            requestAnimationFrame(() => contextMenuReturnFocusRef.current?.focus());
-          }}
+          onClose={() => setContextMenu(null)}
         />
       )}
       {networkDialog && (

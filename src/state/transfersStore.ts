@@ -18,7 +18,8 @@ interface TransfersState {
   applyCancelled: (payload: CancelledEventPayload) => void;
   applyBrokenMedia: (payload: BrokenMediaEventPayload) => void;
   clearBrokenMediaAlert: (jobId: string) => void;
-  setResumeBlockedReason: (jobId: string, reason: string | null) => void;
+  setActionError: (jobId: string, error: string | null) => void;
+  setResumed: (jobId: string, resumed: boolean) => void;
 }
 
 function updateJob(
@@ -98,8 +99,13 @@ export const useTransfersStore = create<TransfersState>((set) => ({
       jobs: updateJob(state.jobs, jobId, { pendingBrokenMedia: null }),
     })),
 
-  setResumeBlockedReason: (jobId, reason) =>
+  setActionError: (jobId, actionError) =>
     set((state) => ({
-      jobs: updateJob(state.jobs, jobId, { resumeBlockedReason: reason }),
+      jobs: updateJob(state.jobs, jobId, { actionError }),
+    })),
+
+  setResumed: (jobId, resumed) =>
+    set((state) => ({
+      jobs: updateJob(state.jobs, jobId, { resumed }),
     })),
 }));

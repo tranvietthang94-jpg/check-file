@@ -85,6 +85,13 @@ mod imp {
 }
 
 pub fn rename_volume(mount_point: &str, label: &str) -> io::Result<()> {
+    // That label belongs to the server's volume, not to this computer.
+    if crate::disks::is_network_drive(mount_point) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Không thể đổi tên ổ mạng.",
+        ));
+    }
     imp::rename(mount_point, label)
 }
 

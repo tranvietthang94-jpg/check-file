@@ -4,12 +4,14 @@ interface DriveIconProps {
   className?: string;
 }
 
-/** Cloud, phone, and UNC mounts use the cloud glyph instead of a drive outline. */
-export function isCloudDisk(disk: { fileSystem: string; mountPoint: string }): boolean {
+/** Cloud, phone, and network disks use the cloud glyph instead of a drive
+ * outline. A mapped drive has a letter as mount point and its share as name. */
+export function isCloudDisk(disk: { name: string; fileSystem: string; mountPoint: string }): boolean {
   return (
     disk.fileSystem === "Cloud" ||
     disk.fileSystem === "MTP" ||
-    disk.mountPoint.startsWith("\\\\")
+    disk.mountPoint.startsWith("\\\\") ||
+    disk.name.startsWith("\\\\")
   );
 }
 

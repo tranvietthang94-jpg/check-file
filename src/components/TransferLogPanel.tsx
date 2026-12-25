@@ -56,6 +56,11 @@ function LogRow({ entry, onViewClips }: { entry: TransferLogEntry; onViewClips: 
             {entry.moveDeleteFailed.length} di chuyển-xóa thất bại
           </span>
         )}
+        {entry.brokenMediaFiles.length > 0 && (
+          <span className="text-orange-400" title={entry.brokenMediaFiles.join(", ")}>
+            {entry.brokenMediaFiles.length} tệp hỏng (0 byte) ở nguồn
+          </span>
+        )}
         {entry.missingFiles.length > 0 && (
           <span className="text-red-400" title={entry.missingFiles.join(", ")}>
             {entry.missingFiles.length} tệp bị thiếu ở đích

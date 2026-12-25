@@ -30,13 +30,14 @@ interface TransfersPanelProps {
 
 /** Matches OffShoot's progress-bar color coding: grey while queued, blue
  * while copying, green on a clean completion, red for a hardware/checksum
- * failure, orange for a cancelled job or one with an integrity issue
- * (broken/corrupted source media) that was continued anyway. */
+ * failure, orange for a cancelled job, one with an integrity issue
+ * (broken/corrupted source media) that was continued anyway, or a Move that
+ * left source files behind. */
 function progressBarColor(job: TransferJob): string {
   if (job.status === "cancelled") return "bg-orange-500";
   if (job.status === "complete") {
     if (job.failedFiles.length > 0 || job.missingFiles.length > 0) return "bg-red-400";
-    if (job.brokenMediaFiles.length > 0) return "bg-orange-500";
+    if (job.brokenMediaFiles.length > 0 || job.moveDeleteFailed.length > 0) return "bg-orange-500";
     return "bg-green-500";
   }
   if (job.status === "copying") return "bg-blue-500";
@@ -61,7 +62,7 @@ const STATUS_LABEL: Record<TransferJob["status"], string> = {
 function statusBadgeTone(job: TransferJob): BadgeTone {
   if (job.status === "cancelled") return "orange";
   if (job.failedFiles.length > 0 || job.missingFiles.length > 0) return "red";
-  if (job.brokenMediaFiles.length > 0) return "orange";
+  if (job.brokenMediaFiles.length > 0 || job.moveDeleteFailed.length > 0) return "orange";
   return "green";
 }
 
@@ -109,8 +110,13 @@ function JobRow({
           {canResume(job) && (
             <IconButton
               tone="blue"
+              disabled={job.resumed}
               onClick={() => onResume(job)}
-              title="Tiếp tục -- sao chép lại từ đầu cùng nguồn → đích -- các tệp đã sao lưu sẽ tự động được bỏ qua"
+              title={
+                job.resumed
+                  ? "Đã tiếp tục bằng một lượt truyền mới"
+                  : "Tiếp tục -- sao chép lại từ đầu cùng nguồn → đích -- các tệp đã sao lưu sẽ tự động được bỏ qua"
+              }
               aria-label="Tiếp tục"
               icon={<ResumeIcon className="h-3.5 w-3.5" />}
             />
@@ -197,10 +203,10 @@ function JobRow({
           </div>
         </div>
       )}
-      {job.resumeBlockedReason && (
+      {job.actionError && (
         <p className="flex items-start gap-1.5 text-xs text-red-400">
           <TriangleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          {job.resumeBlockedReason}
+          {job.actionError}
         </p>
       )}
       {job.verifiedFiles.length > 0 && (
@@ -318,10 +324,13 @@ export function TransfersPanel({
                     onResolveBrokenMedia={onResolveBrokenMedia}
                   />
                 ))}
+                {/* Relays that cannot start arrive as failed rows of their own. */}
                 {group.mode === "cascade" &&
                   groupJobs.length < group.destinationLabels.length &&
                   groupJobs.length > 0 &&
-                  groupJobs[0].status === "complete" && (
+                  groupJobs[0].status === "complete" &&
+                  groupJobs[0].failedFiles.length === 0 &&
+                  groupJobs[0].missingFiles.length === 0 && (
                     <li className="text-xs text-neutral-500">Đang chờ chuyển tiếp…</li>
                   )}
               </ul>

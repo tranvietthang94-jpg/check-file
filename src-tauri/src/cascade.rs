@@ -1,10 +1,16 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use uuid::Uuid;
 
-use crate::copy_engine::{self, CopyOutcome, JobRegistry};
+use crate::checksum::ChecksumAlgorithm;
+use crate::copy_engine::{
+    self, CopyOutcome, ExpectedChecksums, FailedFile, JobRegistry, VerificationMode,
+};
+use crate::organize::OrganizeSettings;
 use crate::source_selection::SourceSelection;
 
 pub const GROUP_JOB_ADDED_EVENT: &str = "transfer-group-job-added";
@@ -41,38 +47,86 @@ pub struct GroupJobAddedPayload {
     /// frontend treats that as "can't verify" rather than blocking Resume.
     pub source_volume_signature: Option<String>,
     pub selected_paths: Option<Vec<String>>,
+    /// What this job really runs with, so Resume repeats this job and not
+    /// whatever the settings happen to be by then.
+    pub verification_mode: VerificationMode,
+    pub checksum_algorithm: ChecksumAlgorithm,
+    pub source_name: String,
+    pub organize: OrganizeSettings,
 }
 
 /// A relay hop should only run if the file(s) it depends on are actually
 /// intact on disk. Pure decision, no I/O, so it's trivially unit-testable
 /// without touching Tauri.
 fn should_cascade_continue(hop1_outcome: &CopyOutcome) -> bool {
-    !hop1_outcome.cancelled && hop1_outcome.failed_files.is_empty()
+    !hop1_outcome.cancelled
+        && hop1_outcome.failed_files.is_empty()
+        && hop1_outcome.missing_files.is_empty()
 }
 
+/// Exactly what hop 1 left on the primary, and nothing else: the primary is
+/// often a drive with older projects on it. `None` when hop 1 had nothing to
+/// copy.
 fn selection_for_relay(
+    source: &Path,
     selection: Option<&SourceSelection>,
-    primary: &std::path::Path,
+    primary: &Path,
+    organize: &OrganizeSettings,
     hop1_outcome: &CopyOutcome,
 ) -> std::io::Result<Option<SourceSelection>> {
-    let Some(selection) = selection else {
-        return Ok(None);
-    };
-    let output_paths: Vec<PathBuf> = hop1_outcome
+    let mut output_paths: Vec<PathBuf> = hop1_outcome
         .mhl_entries
         .iter()
-        .map(|entry| primary.join(&entry.relative_path))
-        .chain(
-            hop1_outcome
-                .skipped_files
-                .iter()
-                .map(|entry| primary.join(&entry.path)),
-        )
+        .map(|entry| &entry.relative_path)
+        .chain(hop1_outcome.skipped_files.iter().map(|entry| &entry.path))
+        .map(|relative| primary.join(relative))
         .collect();
+    output_paths.extend(empty_folders_on_primary(
+        source, selection, primary, organize,
+    ));
     if output_paths.is_empty() {
-        return selection.rebase(primary.to_path_buf()).map(Some);
+        return Ok(None);
     }
     SourceSelection::new(primary.to_path_buf(), output_paths).map(Some)
+}
+
+/// The empty folders hop 1 recreated, which no file path would bring along.
+fn empty_folders_on_primary(
+    source: &Path,
+    selection: Option<&SourceSelection>,
+    primary: &Path,
+    organize: &OrganizeSettings,
+) -> Vec<PathBuf> {
+    if organize.ignore_empty_folders || organize.flatten || organize.folder_template.is_some() {
+        return Vec::new();
+    }
+    let roots = selection.map_or_else(
+        || vec![source.to_path_buf()],
+        |selection| selection.selected_paths().to_vec(),
+    );
+    roots
+        .iter()
+        .flat_map(|root| walkdir::WalkDir::new(root).into_iter().flatten())
+        .filter(|entry| entry.file_type().is_dir() && entry.path() != source)
+        .filter_map(|entry| Some(entry.path().strip_prefix(source).ok()?.to_path_buf()))
+        .map(|relative| primary.join(crate::organize::with_underscores(relative, organize)))
+        .filter(|folder| {
+            std::fs::read_dir(folder).is_ok_and(|mut items| items.next().is_none())
+        })
+        .collect()
+}
+
+/// The checksums hop 1 read from the card, so a relay can tell that the
+/// primary copy it reads from is still the same footage.
+fn expected_checksums(hop1_outcome: &CopyOutcome) -> ExpectedChecksums {
+    hop1_outcome
+        .mhl_entries
+        .iter()
+        .filter_map(|entry| {
+            let key = crate::dedup::name_key(Path::new(&entry.relative_path));
+            Some((key, entry.checksum.clone()?))
+        })
+        .collect()
 }
 
 fn without_move(mut options: copy_engine::TransferOptions) -> copy_engine::TransferOptions {
@@ -97,39 +151,37 @@ fn hop1_options(
 
 /// Hop 2's "source" is the primary destination we just wrote and verified:
 /// it must never be deleted, and it is already renamed and filed, so the
-/// relay mirrors it as-is instead of applying the templates a second time.
+/// relay mirrors it as-is instead of applying the templates or the filters a
+/// second time (a filter may no longer match the renamed files).
 /// The paper-trail settings aren't destructive, so hop 2 still honors them.
 fn relay_options(options: &copy_engine::TransferOptions) -> copy_engine::TransferOptions {
     let mut relay = without_move(options.clone());
     relay.organize.rename_template = None;
     relay.organize.folder_template = None;
     relay.organize.flatten = false;
+    relay.organize.selective_copy = Default::default();
+    relay.organize.bundle_ignore = None;
     relay
 }
 
-struct SpawnJobRequest {
-    source: PathBuf,
-    source_selection: Option<SourceSelection>,
-    destination: PathBuf,
-    hop: u8,
-    options: copy_engine::TransferOptions,
-}
-
-fn spawn_job<R: Runtime>(
+/// Registers a new job, takes its place in the queue and tells the frontend
+/// about it.
+fn announce_job<R: Runtime>(
     app_handle: &AppHandle<R>,
     group_id: &str,
-    request: SpawnJobRequest,
-) -> String {
-    let SpawnJobRequest {
-        source,
-        source_selection,
-        destination,
-        hop,
-        options,
-    } = request;
+    source: &Path,
+    source_selection: Option<&SourceSelection>,
+    destination: &Path,
+    hop: u8,
+    options: &copy_engine::TransferOptions,
+) -> (String, Arc<AtomicBool>) {
     let job_id = Uuid::new_v4().to_string();
-    let cancel_flag = app_handle.state::<JobRegistry>().register(job_id.clone());
-
+    // Looked up before the job joins the queue: an offline drive can take a
+    // while to answer, and the jobs behind this one would wait for it.
+    let source_volume_signature = crate::disks::volume_signature(&source.display().to_string());
+    let registry = app_handle.state::<JobRegistry>();
+    let cancel_flag = registry.register(job_id.clone());
+    registry.enqueue(&job_id, group_id);
     let _ = app_handle.emit(
         GROUP_JOB_ADDED_EVENT,
         GroupJobAddedPayload {
@@ -138,131 +190,199 @@ fn spawn_job<R: Runtime>(
             source: source.display().to_string(),
             destination: destination.display().to_string(),
             hop,
-            source_volume_signature: crate::disks::volume_signature(&source.display().to_string()),
-            selected_paths: source_selection.as_ref().map(|selection| {
+            source_volume_signature,
+            selected_paths: source_selection.map(|selection| {
                 selection
                     .selected_paths()
                     .iter()
                     .map(|path| path.display().to_string())
                     .collect()
             }),
+            verification_mode: options.verification_mode,
+            checksum_algorithm: options.checksum_algorithm,
+            source_name: options.source_name.clone(),
+            organize: options.organize.clone(),
         },
     );
+    (job_id, cancel_flag)
+}
 
-    let app_handle_thread = app_handle.clone();
-    let job_id_thread = job_id.clone();
-    let group_id_thread = group_id.to_string();
-    std::thread::spawn(move || {
-        let admitted = app_handle_thread.state::<JobRegistry>().wait_for_turn(
-            &job_id_thread,
-            &group_id_thread,
-            &cancel_flag,
+/// Ends a job that was stopped before it copied anything.
+fn finish_unstarted<R: Runtime>(app_handle: &AppHandle<R>, job_id: &str) {
+    let _ = app_handle.emit(
+        copy_engine::CANCELLED_EVENT,
+        copy_engine::CancelledPayload {
+            job_id: job_id.to_string(),
+        },
+    );
+    app_handle.state::<JobRegistry>().remove(job_id);
+}
+
+/// Why the relays of a cascade did not run.
+enum RelaysNotRun {
+    /// The user stopped the first copy.
+    Cancelled,
+    /// The first copy had nothing to copy, so neither do the relays.
+    NothingToCopy,
+    Failed(String),
+}
+
+/// Reports every relay destination that got nothing as a job of its own, from
+/// the original source, so the missing copy is visible and Resume can make it.
+#[allow(clippy::too_many_arguments)]
+fn report_relays_not_run<R: Runtime>(
+    app_handle: &AppHandle<R>,
+    group_id: &str,
+    source: &Path,
+    source_selection: Option<&SourceSelection>,
+    destinations: &[PathBuf],
+    options: &copy_engine::TransferOptions,
+    reason: &RelaysNotRun,
+) {
+    let options = without_move(options.clone());
+    for destination in destinations {
+        let (job_id, _) = announce_job(
+            app_handle,
+            group_id,
+            source,
+            source_selection,
+            destination,
+            2,
+            &options,
         );
-        if !admitted {
-            let _ = app_handle_thread.emit(
-                copy_engine::CANCELLED_EVENT,
-                copy_engine::CancelledPayload {
-                    job_id: job_id_thread.clone(),
-                },
-            );
-            app_handle_thread
-                .state::<JobRegistry>()
-                .remove(&job_id_thread);
+        if matches!(reason, RelaysNotRun::Cancelled) {
+            finish_unstarted(app_handle, &job_id);
+            continue;
+        }
+        let failed_files = match reason {
+            RelaysNotRun::Failed(message) => vec![FailedFile {
+                path: destination.display().to_string(),
+                message: message.clone(),
+            }],
+            _ => Vec::new(),
+        };
+        let now = std::time::SystemTime::now();
+        copy_engine::finish_job(
+            app_handle,
+            &job_id,
+            source,
+            destination,
+            &options,
+            now,
+            now,
+            &CopyOutcome {
+                failed_files,
+                ..CopyOutcome::default()
+            },
+        );
+    }
+}
+
+struct SpawnJobRequest {
+    source: PathBuf,
+    source_selection: Option<SourceSelection>,
+    destination: PathBuf,
+    hop: u8,
+    options: copy_engine::TransferOptions,
+    expected_checksums: Option<Arc<ExpectedChecksums>>,
+}
+
+fn spawn_job<R: Runtime>(app_handle: &AppHandle<R>, group_id: &str, request: SpawnJobRequest) {
+    let SpawnJobRequest {
+        source,
+        source_selection,
+        destination,
+        hop,
+        options,
+        expected_checksums,
+    } = request;
+    let (job_id, cancel_flag) = announce_job(
+        app_handle,
+        group_id,
+        &source,
+        source_selection.as_ref(),
+        &destination,
+        hop,
+        &options,
+    );
+
+    let app_handle = app_handle.clone();
+    let group_id = group_id.to_string();
+    std::thread::spawn(move || {
+        let registry = app_handle.state::<JobRegistry>();
+        if !registry.wait_for_turn(&job_id, &group_id, &cancel_flag) {
+            finish_unstarted(&app_handle, &job_id);
             return;
         }
-
         copy_engine::run_copy_job(
-            app_handle_thread,
+            app_handle.clone(),
             copy_engine::CopyJobRequest {
-                job_id: job_id_thread,
+                job_id,
                 source,
                 source_selection,
                 destination,
                 cancel_flag,
                 options,
+                expected_checksums,
             },
         );
     });
-
-    job_id
 }
 
 fn spawn_fanout<R: Runtime>(
     app_handle: &AppHandle<R>,
     group_id: &str,
-    source: &std::path::Path,
+    source: &Path,
     source_selection: Option<SourceSelection>,
     destinations: Vec<PathBuf>,
     options: copy_engine::TransferOptions,
 ) {
-    let mut lanes = Vec::with_capacity(destinations.len());
-    for destination in destinations {
-        let job_id = Uuid::new_v4().to_string();
-        let cancel_flag = app_handle.state::<JobRegistry>().register(job_id.clone());
-        let _ = app_handle.emit(
-            GROUP_JOB_ADDED_EVENT,
-            GroupJobAddedPayload {
-                group_id: group_id.to_string(),
-                job_id: job_id.clone(),
-                source: source.display().to_string(),
-                destination: destination.display().to_string(),
-                hop: 1,
-                source_volume_signature: crate::disks::volume_signature(
-                    &source.display().to_string(),
-                ),
-                selected_paths: source_selection.as_ref().map(|selection| {
-                    selection
-                        .selected_paths()
-                        .iter()
-                        .map(|path| path.display().to_string())
-                        .collect()
-                }),
-            },
-        );
-        lanes.push(crate::fanout::FanoutLane {
-            job_id,
-            destination,
-            cancel_flag,
-        });
-    }
+    let mut lanes: Vec<crate::fanout::FanoutLane> = destinations
+        .into_iter()
+        .map(|destination| {
+            let (job_id, cancel_flag) = announce_job(
+                app_handle,
+                group_id,
+                source,
+                source_selection.as_ref(),
+                &destination,
+                1,
+                &options,
+            );
+            crate::fanout::FanoutLane {
+                job_id,
+                destination,
+                cancel_flag,
+            }
+        })
+        .collect();
 
-    let app_handle_thread = app_handle.clone();
-    let group_id_thread = group_id.to_string();
+    let app_handle = app_handle.clone();
+    let group_id = group_id.to_string();
     let source = source.to_path_buf();
     std::thread::spawn(move || {
-        let Some(leader) = lanes.first() else {
-            return;
-        };
-        let admitted = app_handle_thread.state::<JobRegistry>().wait_for_turn(
-            &leader.job_id,
-            &group_id_thread,
-            &leader.cancel_flag,
-        );
-        if !admitted {
-            for lane in &lanes {
-                let _ = app_handle_thread.emit(
-                    copy_engine::CANCELLED_EVENT,
-                    copy_engine::CancelledPayload {
-                        job_id: lane.job_id.clone(),
-                    },
-                );
-                app_handle_thread
-                    .state::<JobRegistry>()
-                    .remove(&lane.job_id);
+        let registry = app_handle.state::<JobRegistry>();
+        // The first lane waits for the whole group. Stopping it must not stop
+        // the others, so the next one takes over.
+        while let Some(leader) = lanes.first() {
+            if registry.wait_for_turn(&leader.job_id, &group_id, &leader.cancel_flag) {
+                break;
             }
+            finish_unstarted(&app_handle, &leader.job_id);
+            lanes.remove(0);
+        }
+        if lanes.is_empty() {
             return;
         }
         for lane in lanes.iter().skip(1) {
-            app_handle_thread
-                .state::<JobRegistry>()
-                .admit_alongside(&lane.job_id, &group_id_thread);
+            registry.admit_alongside(&lane.job_id, &group_id);
         }
 
         let started_at = std::time::SystemTime::now();
         let sinks: Vec<copy_engine::TauriProgressSink<'_, R>> = lanes
             .iter()
             .map(|lane| copy_engine::TauriProgressSink {
-                app_handle: &app_handle_thread,
+                app_handle: &app_handle,
                 job_id: lane.job_id.clone(),
                 cancel_flag: lane.cancel_flag.clone(),
             })
@@ -271,26 +391,125 @@ fn spawn_fanout<R: Runtime>(
             .iter()
             .map(|sink| sink as &dyn copy_engine::ProgressSink)
             .collect();
-        let outcomes = crate::fanout::run_fanout_core(
+        crate::fanout::run_fanout_core(
             &sink_refs,
             &lanes,
             &source,
             source_selection.as_ref(),
             &options,
+            &mut |index, outcome| {
+                copy_engine::finish_job(
+                    &app_handle,
+                    &lanes[index].job_id,
+                    &source,
+                    &lanes[index].destination,
+                    &options,
+                    started_at,
+                    std::time::SystemTime::now(),
+                    outcome,
+                );
+            },
         );
-        let finished_at = std::time::SystemTime::now();
-        for (lane, outcome) in lanes.iter().zip(outcomes.iter()) {
-            copy_engine::finish_job(
-                &app_handle_thread,
-                &lane.job_id,
+    });
+}
+
+/// The first copy of a cascade, then its relays.
+fn spawn_cascade<R: Runtime>(
+    app_handle: &AppHandle<R>,
+    group_id: &str,
+    source: PathBuf,
+    source_selection: Option<SourceSelection>,
+    primary: PathBuf,
+    rest: Vec<PathBuf>,
+    options: copy_engine::TransferOptions,
+) {
+    let hop1 = hop1_options(&options, rest.len());
+    let (job_id, cancel_flag) = announce_job(
+        app_handle,
+        group_id,
+        &source,
+        source_selection.as_ref(),
+        &primary,
+        1,
+        &hop1,
+    );
+
+    let app_handle = app_handle.clone();
+    let group_id = group_id.to_string();
+    std::thread::spawn(move || {
+        let not_run = |reason: RelaysNotRun| {
+            report_relays_not_run(
+                &app_handle,
+                &group_id,
                 &source,
-                &lane.destination,
+                source_selection.as_ref(),
+                &rest,
                 &options,
-                started_at,
-                finished_at,
-                outcome,
+                &reason,
             );
+        };
+        let registry = app_handle.state::<JobRegistry>();
+        if !registry.wait_for_turn(&job_id, &group_id, &cancel_flag) {
+            finish_unstarted(&app_handle, &job_id);
+            not_run(RelaysNotRun::Cancelled);
+            return;
         }
+        // Keeps the source's turn between the first copy ending and its
+        // relays being queued; the next source would start in that gap.
+        let slot = format!("{job_id}-relays");
+        registry.admit_alongside(&slot, &group_id);
+
+        let outcome = copy_engine::run_copy_job(
+            app_handle.clone(),
+            copy_engine::CopyJobRequest {
+                job_id,
+                source: source.clone(),
+                source_selection: source_selection.clone(),
+                destination: primary.clone(),
+                cancel_flag,
+                options: hop1,
+                expected_checksums: None,
+            },
+        );
+
+        if outcome.cancelled {
+            not_run(RelaysNotRun::Cancelled);
+        } else if !should_cascade_continue(&outcome) {
+            not_run(RelaysNotRun::Failed(
+                "not copied: the first copy did not finish cleanly".to_string(),
+            ));
+        } else {
+            match selection_for_relay(
+                &source,
+                source_selection.as_ref(),
+                &primary,
+                &options.organize,
+                &outcome,
+            ) {
+                Ok(None) => not_run(RelaysNotRun::NothingToCopy),
+                Err(err) => not_run(RelaysNotRun::Failed(format!(
+                    "not copied: the first copy could not be read back: {err}"
+                ))),
+                Ok(relay_selection) => {
+                    let expected = Arc::new(expected_checksums(&outcome));
+                    for destination in &rest {
+                        spawn_job(
+                            &app_handle,
+                            &group_id,
+                            SpawnJobRequest {
+                                source: primary.clone(),
+                                source_selection: relay_selection.clone(),
+                                destination: destination.clone(),
+                                hop: 2,
+                                options: relay_options(&options),
+                                expected_checksums: Some(expected.clone()),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        registry.release_slot(&slot);
     });
 }
 
@@ -351,111 +570,25 @@ pub fn start_transfer_group<R: Runtime>(
                             destination,
                             hop: 1,
                             options: job_options.clone(),
+                            expected_checksums: None,
                         },
                     );
                 }
             }
         }
         TransferGroupMode::Cascade => {
-            let mut iter = destinations.into_iter();
-            let Some(primary) = iter.next() else {
-                return group_id;
-            };
-            let rest: Vec<PathBuf> = iter.collect();
-
-            let hop1_job_id = Uuid::new_v4().to_string();
-            let cancel_flag = app_handle
-                .state::<JobRegistry>()
-                .register(hop1_job_id.clone());
-            let _ = app_handle.emit(
-                GROUP_JOB_ADDED_EVENT,
-                GroupJobAddedPayload {
-                    group_id: group_id.clone(),
-                    job_id: hop1_job_id.clone(),
-                    source: source.display().to_string(),
-                    destination: primary.display().to_string(),
-                    hop: 1,
-                    source_volume_signature: crate::disks::volume_signature(
-                        &source.display().to_string(),
-                    ),
-                    selected_paths: source_selection.as_ref().map(|selection| {
-                        selection
-                            .selected_paths()
-                            .iter()
-                            .map(|path| path.display().to_string())
-                            .collect()
-                    }),
-                },
-            );
-
-            let app_handle_thread = app_handle.clone();
-            let group_id_thread = group_id.clone();
-            let primary_thread = primary.clone();
-            let options_thread = options;
-            let hop1_job_id_thread = hop1_job_id.clone();
-            let source_selection_thread = source_selection.clone();
-
-            std::thread::spawn(move || {
-                let admitted = app_handle_thread.state::<JobRegistry>().wait_for_turn(
-                    &hop1_job_id_thread,
-                    &group_id_thread,
-                    &cancel_flag,
+            let mut destinations = destinations.into_iter();
+            if let Some(primary) = destinations.next() {
+                spawn_cascade(
+                    &app_handle,
+                    &group_id,
+                    source,
+                    source_selection,
+                    primary,
+                    destinations.collect(),
+                    options,
                 );
-                if !admitted {
-                    let _ = app_handle_thread.emit(
-                        copy_engine::CANCELLED_EVENT,
-                        copy_engine::CancelledPayload {
-                            job_id: hop1_job_id_thread.clone(),
-                        },
-                    );
-                    app_handle_thread
-                        .state::<JobRegistry>()
-                        .remove(&hop1_job_id_thread);
-                    return;
-                }
-
-                let outcome = copy_engine::run_copy_job(
-                    app_handle_thread.clone(),
-                    copy_engine::CopyJobRequest {
-                        job_id: hop1_job_id,
-                        source,
-                        source_selection: source_selection_thread.clone(),
-                        destination: primary_thread.clone(),
-                        cancel_flag,
-                        options: hop1_options(&options_thread, rest.len()),
-                    },
-                );
-
-                if !should_cascade_continue(&outcome) {
-                    return;
-                }
-
-                let relay_selection = match selection_for_relay(
-                    source_selection_thread.as_ref(),
-                    &primary_thread,
-                    &outcome,
-                ) {
-                    Ok(selection) => selection,
-                    Err(error) => {
-                        eprintln!("Cannot preserve selected paths for cascade relay: {error}");
-                        return;
-                    }
-                };
-
-                for destination in rest {
-                    spawn_job(
-                        &app_handle_thread,
-                        &group_id_thread,
-                        SpawnJobRequest {
-                            source: primary_thread.clone(),
-                            source_selection: relay_selection.clone(),
-                            destination,
-                            hop: 2,
-                            options: relay_options(&options_thread),
-                        },
-                    );
-                }
-            });
+            }
         }
     }
 
@@ -561,50 +694,187 @@ mod tests {
         assert!(!with_relays.move_after_transfer && !with_relays.move_same_volume);
     }
 
+    fn run_job(
+        source: &Path,
+        selection: Option<&SourceSelection>,
+        destination: &Path,
+        options: copy_engine::CopyOptions<'_>,
+    ) -> CopyOutcome {
+        let flag = AtomicBool::new(false);
+        let id = Uuid::new_v4().to_string();
+        match selection {
+            Some(selection) => copy_engine::run_copy_core_with_selection(
+                &NoopSink,
+                id,
+                selection,
+                destination,
+                &flag,
+                options,
+            ),
+            None => run_copy_core(&NoopSink, id, source, destination, &flag, options),
+        }
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The primary already holds an older project, and the filter only matches
+    /// the names the files had on the card.
     #[test]
-    fn relay_keeps_the_names_hop_one_already_gave_the_files() {
-        let source_dir = tempfile::tempdir().unwrap();
-        let primary_dir = tempfile::tempdir().unwrap();
-        let secondary_dir = tempfile::tempdir().unwrap();
-        fs::write(source_dir.path().join("clip.mov"), b"camera card footage").unwrap();
-        let options = test_options(
-            OrganizeSettings {
-                rename_template: Some("{Source Name}_{Filename}".to_string()),
+    fn a_relay_copies_exactly_what_hop_one_wrote() {
+        let card = tempfile::tempdir().unwrap();
+        fs::write(card.path().join("C0001.MP4"), b"footage").unwrap();
+        fs::create_dir(card.path().join("EMPTY")).unwrap();
+        for rename_template in [None, Some("{Source Name}_{Counter}".to_string())] {
+            let primary = tempfile::tempdir().unwrap();
+            let secondary = tempfile::tempdir().unwrap();
+            fs::write(primary.path().join("C00_OLD.mov"), b"unrelated").unwrap();
+            fs::create_dir(primary.path().join("OLD_EMPTY")).unwrap();
+            let mut organize = OrganizeSettings {
+                rename_template,
+                ignore_empty_folders: false,
                 ..OrganizeSettings::default()
-            },
-            false,
-        );
-        let cancel_flag = AtomicBool::new(false);
+            };
+            organize.selective_copy.mode = crate::organize::SelectiveCopyMode::Include;
+            organize.selective_copy.patterns = vec!["C00".to_string()];
+            let options = test_options(organize, false);
 
-        run_copy_core(
-            &NoopSink,
-            "hop1".to_string(),
-            source_dir.path(),
-            primary_dir.path(),
-            &cancel_flag,
-            options.copy_options(),
-        );
-        let relay = relay_options(&options);
-        let hop2 = run_copy_core(
-            &NoopSink,
-            "hop2".to_string(),
-            primary_dir.path(),
-            secondary_dir.path(),
-            &cancel_flag,
-            relay.copy_options(),
-        );
+            let hop1 = run_job(card.path(), None, primary.path(), options.copy_options());
+            assert!(should_cascade_continue(&hop1), "{:?}", hop1.failed_files);
+            let relay = selection_for_relay(
+                card.path(),
+                None,
+                primary.path(),
+                &options.organize,
+                &hop1,
+            )
+            .unwrap()
+            .expect("hop 1 copied a file");
+            let hop2 = run_job(
+                primary.path(),
+                Some(&relay),
+                secondary.path(),
+                relay_options(&options).copy_options(),
+            );
 
-        let names = |dir: &std::path::Path| -> Vec<String> {
-            let mut names: Vec<String> = fs::read_dir(dir)
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-                .collect();
-            names.sort();
-            names
+            assert!(hop2.failed_files.is_empty(), "{:?}", hop2.failed_files);
+            assert_eq!(
+                names(secondary.path()),
+                [hop1.mhl_entries[0].relative_path.clone(), "EMPTY".to_string()]
+            );
+        }
+    }
+
+    #[test]
+    fn a_relay_keeps_nested_and_renamed_empty_folders() {
+        let card = tempfile::tempdir().unwrap();
+        let day = card.path().join("Day 1");
+        fs::create_dir_all(day.join("empty dir")).unwrap();
+        fs::write(day.join("clip.mov"), b"footage").unwrap();
+        let organize = OrganizeSettings {
+            force_underscores: true,
+            ignore_empty_folders: false,
+            ..OrganizeSettings::default()
         };
-        assert!(hop2.failed_files.is_empty());
-        assert_ne!(names(primary_dir.path()), vec!["clip.mov".to_string()]);
-        assert_eq!(names(secondary_dir.path()), names(primary_dir.path()));
+        let options = test_options(organize, false);
+        let selection = SourceSelection::new(card.path().to_path_buf(), vec![day]).unwrap();
+        for selection in [None, Some(&selection)] {
+            let primary = tempfile::tempdir().unwrap();
+            let hop1 = run_job(
+                card.path(),
+                selection,
+                primary.path(),
+                options.copy_options(),
+            );
+            assert!(hop1.failed_files.is_empty(), "{:?}", hop1.failed_files);
+            assert_eq!(names(primary.path()), ["Day_1"]);
+            assert_eq!(
+                empty_folders_on_primary(
+                    card.path(),
+                    selection,
+                    primary.path(),
+                    &options.organize
+                ),
+                [primary.path().join("Day_1").join("empty_dir")]
+            );
+        }
+    }
+
+    /// Such as a RAID volume mounted to a folder instead of a drive letter.
+    #[test]
+    fn a_primary_below_a_folder_link_can_still_be_relayed() {
+        let card = tempfile::tempdir().unwrap();
+        let volume = tempfile::tempdir().unwrap();
+        let mounts = tempfile::tempdir().unwrap();
+        let secondary = tempfile::tempdir().unwrap();
+        fs::write(card.path().join("clip.mov"), b"footage").unwrap();
+        fs::create_dir(volume.path().join("Backup")).unwrap();
+        crate::path_safety::link_dir(volume.path(), &mounts.path().join("RAID"));
+        let primary = mounts.path().join("RAID").join("Backup");
+        let options = test_options(OrganizeSettings::default(), false);
+
+        let hop1 = run_job(card.path(), None, &primary, options.copy_options());
+        let relay = selection_for_relay(card.path(), None, &primary, &options.organize, &hop1)
+            .unwrap()
+            .unwrap();
+        let hop2 = run_job(
+            &primary,
+            Some(&relay),
+            secondary.path(),
+            relay_options(&options).copy_options(),
+        );
+        assert!(hop2.failed_files.is_empty(), "{:?}", hop2.failed_files);
+        assert_eq!(names(secondary.path()), ["clip.mov"]);
+    }
+
+    #[test]
+    fn a_relay_notices_damage_on_the_primary_since_hop_one() {
+        let card = tempfile::tempdir().unwrap();
+        let primary = tempfile::tempdir().unwrap();
+        let secondary = tempfile::tempdir().unwrap();
+        fs::write(card.path().join("clip.mov"), b"footage").unwrap();
+        let mut options = test_options(OrganizeSettings::default(), false);
+        options.verification_mode = VerificationMode::Source;
+        let hop1 = run_job(card.path(), None, primary.path(), options.copy_options());
+        fs::write(primary.path().join("clip.mov"), b"damaged").unwrap();
+
+        let expected = expected_checksums(&hop1);
+        let copy_options = options.copy_options().expecting(Some(&expected));
+        let hop2 = run_job(primary.path(), None, secondary.path(), copy_options);
+
+        assert_eq!(hop2.failed_files.len(), 1);
+        assert!(names(secondary.path()).is_empty());
+    }
+
+    #[test]
+    fn nothing_is_relayed_when_hop_one_had_nothing_to_copy() {
+        let card = tempfile::tempdir().unwrap();
+        let primary = tempfile::tempdir().unwrap();
+        fs::write(primary.path().join("old.mov"), b"unrelated").unwrap();
+        let options = test_options(OrganizeSettings::default(), false);
+        let hop1 = run_job(card.path(), None, primary.path(), options.copy_options());
+        let relay = selection_for_relay(
+            card.path(),
+            None,
+            primary.path(),
+            &options.organize,
+            &hop1,
+        )
+        .unwrap();
+        assert!(relay.is_none());
+    }
+
+    #[test]
+    fn cascade_stops_if_a_file_vanished_from_the_primary() {
+        let mut outcome = test_outcome(false, 3, Vec::new());
+        outcome.missing_files.push("clip.mov".to_string());
+        assert!(!should_cascade_continue(&outcome));
     }
 
     #[test]
@@ -633,7 +903,14 @@ mod tests {
                 None,
             ),
         );
-        let relay = selection_for_relay(Some(&selection), primary.path(), &outcome).unwrap();
+        let relay = selection_for_relay(
+            source.path(),
+            Some(&selection),
+            primary.path(),
+            &OrganizeSettings::default(),
+            &outcome,
+        )
+        .unwrap();
 
         let relay = relay.expect("selected cascades must stay selected on hop 2");
         assert_eq!(relay.common_root(), primary.path());
@@ -673,7 +950,14 @@ mod tests {
             ),
         );
 
-        let relay = selection_for_relay(Some(&selection), primary.path(), &outcome).unwrap();
+        let relay = selection_for_relay(
+            source.path(),
+            Some(&selection),
+            primary.path(),
+            &organize,
+            &outcome,
+        )
+        .unwrap();
 
         let relay = relay.expect("selected cascade relay");
         assert_eq!(relay.selected_paths(), &[primary.path().join("clip.mov")]);

@@ -37,7 +37,12 @@ export const usePresetsStore = create<PresetsState>((set, get) => ({
   },
 
   remove: async (name) => {
-    await deletePreset(name);
+    try {
+      await deletePreset(name);
+    } catch (err) {
+      set({ error: String(err) });
+      return;
+    }
     await get().refresh();
   },
 }));

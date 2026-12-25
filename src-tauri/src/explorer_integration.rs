@@ -5,6 +5,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use std::{collections::HashSet, collections::VecDeque};
@@ -15,8 +16,12 @@ use crate::source_selection::SourceSelection;
 const MAX_EXPLORER_PATHS: usize = 100;
 // Explorer starts one process per selected item, and each has to boot and
 // hand off to the running app. On a cold start those arrive well over a
-// quarter second apart, which used to drop all but the last item.
+// quarter second apart, which used to drop all but the last item. Two separate
+// Copies inside the window are joined too: an extra item beats a lost one.
 const COPY_AGGREGATION_WINDOW: Duration = Duration::from_secs(2);
+// Source waits for a multi-selection to stop arriving, so keep it short. An
+// item later than this becomes a Source of its own; it is not lost.
+const SOURCE_QUIET_TIME: Duration = Duration::from_millis(600);
 pub const EXPLORER_REQUEST_EVENT: &str = "explorer://request";
 pub const EXPLORER_ERROR_EVENT: &str = "explorer://error";
 
@@ -39,6 +44,18 @@ pub struct ExplorerRequest {
     pub source_selection: Option<SourceSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination_path: Option<PathBuf>,
+}
+
+impl ExplorerRequest {
+    fn new(action: ExplorerAction, paths: Vec<PathBuf>) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            action,
+            paths,
+            source_selection: None,
+            destination_path: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -92,13 +109,18 @@ struct ExplorerMenu {
 
 /// One visible "OffloadKit" parent per target. `ExtendedSubCommandsKey` points at
 /// a per-user Classes key, so the cascade does not need a COM handler or HKLM.
-const EXPLORER_MENUS: [ExplorerMenu; 3] = [
+const EXPLORER_MENUS: [ExplorerMenu; 4] = [
     ExplorerMenu {
         key: r"Software\Classes\*\shell\OffloadKit",
         subcommands: "OffloadKit.FileMenu",
     },
     ExplorerMenu {
         key: r"Software\Classes\Directory\shell\OffloadKit",
+        subcommands: "OffloadKit.DirectoryMenu",
+    },
+    // A card in This PC is a Drive, which the Directory class does not cover.
+    ExplorerMenu {
+        key: r"Software\Classes\Drive\shell\OffloadKit",
         subcommands: "OffloadKit.DirectoryMenu",
     },
     ExplorerMenu {
@@ -188,6 +210,29 @@ fn explorer_verbs() -> &'static [ExplorerVerb] {
 
 fn explorer_menus() -> &'static [ExplorerMenu] {
     &EXPLORER_MENUS
+}
+
+/// Every key tree this app creates or once created. The uninstaller hook in
+/// windows/installer-hooks.nsh removes the same list.
+fn owned_registry_keys() -> impl Iterator<Item = &'static str> {
+    explorer_menus()
+        .iter()
+        .map(|menu| menu.key)
+        .chain(EXPLORER_MENU_ROOTS)
+        .chain(LEGACY_EXPLORER_KEYS)
+}
+
+/// Without a value Explorer assumes "Document" and hides the verb as soon as
+/// more than 15 items are selected; "Player" allows 100.
+const MULTI_SELECT_MODEL: &str = "MultiSelectModel";
+const MULTI_SELECTION: &str = "Player";
+
+fn multi_select_model(verb: &ExplorerVerb) -> &'static str {
+    if verb.single_selection {
+        "Single"
+    } else {
+        MULTI_SELECTION
+    }
 }
 
 #[derive(Clone)]
@@ -325,11 +370,49 @@ fn integration_status_with_registry<R: RegistryAccess>(
         }
     }
 
-    let healthy = matching_commands == explorer_verbs().len();
-    let message = (!problems.is_empty()).then(|| problems.join("; "));
+    let expected_values = explorer_menus()
+        .iter()
+        .flat_map(|menu| {
+            [
+                (menu.key, "ExtendedSubCommandsKey", menu.subcommands),
+                (menu.key, MULTI_SELECT_MODEL, MULTI_SELECTION),
+            ]
+        })
+        .chain(
+            explorer_verbs()
+                .iter()
+                .map(|verb| (verb.key, MULTI_SELECT_MODEL, multi_select_model(verb))),
+        );
+    for (key, name, expected) in expected_values {
+        match registry.get_string(&scope.qualify(key), Some(name)) {
+            Ok(actual) if actual == expected => {}
+            Ok(_) | Err(RegistryAccessError::NotFound) => {
+                problems.push(format!("Registry value is missing or wrong: {key} {name}"));
+            }
+            Err(error) => {
+                return Err(ExplorerIntegrationError::new(
+                    "registryReadFailed",
+                    format!("Cannot read {key}: {error}"),
+                ));
+            }
+        }
+    }
+
+    let mut installed = false;
+    for key in owned_registry_keys() {
+        installed |= registry.key_exists(&scope.qualify(key)).map_err(|error| {
+            ExplorerIntegrationError::new(
+                "registryReadFailed",
+                format!("Cannot inspect {key}: {error}"),
+            )
+        })?;
+    }
+
+    let healthy = problems.is_empty();
+    let message = (!healthy).then(|| problems.join("; "));
     Ok(ExplorerIntegrationStatus {
         supported: cfg!(windows),
-        installed: healthy,
+        installed,
         healthy,
         executable_path: executable_text,
         expected_commands: explorer_verbs().len(),
@@ -361,6 +444,7 @@ fn install_with_registry<R: RegistryAccess>(
             (Some("Icon"), icon),
             (Some("Position"), "Bottom"),
             (Some("ExtendedSubCommandsKey"), menu.subcommands),
+            (Some(MULTI_SELECT_MODEL), MULTI_SELECTION),
         ] {
             write_tracked(registry, &created_keys, &key, name, value, menu.key)?;
         }
@@ -372,16 +456,14 @@ fn install_with_registry<R: RegistryAccess>(
         let command = build_registry_command(executable, &verb.action)?;
         write_tracked(registry, &created_keys, &key, None, verb.label, verb.key)?;
         write_tracked(registry, &created_keys, &key, Some("Icon"), icon, verb.key)?;
-        if verb.single_selection {
-            write_tracked(
-                registry,
-                &created_keys,
-                &key,
-                Some("MultiSelectModel"),
-                "Single",
-                verb.key,
-            )?;
-        }
+        write_tracked(
+            registry,
+            &created_keys,
+            &key,
+            Some(MULTI_SELECT_MODEL),
+            multi_select_model(verb),
+            verb.key,
+        )?;
         let command_key = format!("{key}\\command");
         create_tracked(registry, &mut created_keys, &command_key, verb.key)?;
         write_tracked(
@@ -406,7 +488,7 @@ fn install_with_registry<R: RegistryAccess>(
     remove_registry_keys(
         registry,
         scope,
-        &LEGACY_EXPLORER_KEYS,
+        LEGACY_EXPLORER_KEYS,
         "registryInstallFailed",
     )?;
     Ok(status)
@@ -418,12 +500,9 @@ fn create_tracked<R: RegistryAccess>(
     key: &str,
     failed_key: &str,
 ) -> Result<(), ExplorerIntegrationError> {
-    let existed = registry.key_exists(key).map_err(|error| {
-        ExplorerIntegrationError::new(
-            "registryInstallFailed",
-            format!("Cannot inspect {failed_key}: {error}"),
-        )
-    })?;
+    let existed = registry
+        .key_exists(key)
+        .map_err(|error| rollback_install(registry, created_keys, failed_key, error))?;
     if let Err(error) = registry.create_key(key) {
         return Err(rollback_install(registry, created_keys, failed_key, error));
     }
@@ -450,7 +529,7 @@ fn write_tracked<R: RegistryAccess>(
 fn remove_registry_keys<R: RegistryAccess>(
     registry: &R,
     scope: &RegistryScope,
-    keys: &[&str],
+    keys: impl IntoIterator<Item = &'static str>,
     code: &str,
 ) -> Result<(), ExplorerIntegrationError> {
     for key in keys {
@@ -489,11 +568,12 @@ fn uninstall_with_registry<R: RegistryAccess>(
     scope: &RegistryScope,
     executable: &Path,
 ) -> Result<ExplorerIntegrationStatus, ExplorerIntegrationError> {
-    let mut keys: Vec<&str> = explorer_verbs().iter().map(|verb| verb.key).collect();
-    keys.extend(explorer_menus().iter().map(|menu| menu.key));
-    keys.extend(EXPLORER_MENU_ROOTS);
-    keys.extend(LEGACY_EXPLORER_KEYS);
-    remove_registry_keys(registry, scope, &keys, "registryUninstallFailed")?;
+    remove_registry_keys(
+        registry,
+        scope,
+        owned_registry_keys(),
+        "registryUninstallFailed",
+    )?;
     integration_status_with_registry(registry, scope, executable)
 }
 
@@ -875,10 +955,8 @@ pub struct ExplorerPendingState {
 }
 
 impl ExplorerPendingState {
-    pub fn new(startup_activation: ExplorerActivation) -> Self {
-        let state = Self::default();
-        state.enqueue(startup_activation);
-        state
+    fn frontend_is_ready(&self) -> bool {
+        self.inner.lock().unwrap().frontend_ready
     }
 
     pub fn enqueue(&self, activation: ExplorerActivation) -> Vec<ExplorerEvent> {
@@ -978,49 +1056,131 @@ trait FileDropClipboard {
 }
 
 #[derive(Default)]
-struct ExplorerCopyAggregationInner {
+struct ExplorerCopyAggregation {
     paths: Vec<PathBuf>,
     last_update: Option<Instant>,
 }
 
-#[derive(Default)]
-pub struct ExplorerCopyAggregationState {
-    inner: Mutex<ExplorerCopyAggregationInner>,
-}
-
-impl ExplorerCopyAggregationState {
-    pub fn new(startup_activation: &ExplorerActivation) -> Self {
-        let state = Self::default();
-        if let ExplorerActivation::Request(request) = startup_activation {
-            if matches!(request.action, ExplorerAction::Copy) {
-                let mut inner = state.inner.lock().unwrap();
-                inner.paths = request.paths.clone();
-                inner.last_update = Some(Instant::now());
-            }
-        }
-        state
-    }
-
-    pub fn merge(&self, request: ExplorerRequest) -> ExplorerRequest {
-        self.merge_at(request, Instant::now())
-    }
-
-    fn merge_at(&self, mut request: ExplorerRequest, now: Instant) -> ExplorerRequest {
+impl ExplorerCopyAggregation {
+    fn merge_at(
+        &mut self,
+        mut request: ExplorerRequest,
+        now: Instant,
+        starting_up: bool,
+    ) -> ExplorerRequest {
         if !matches!(request.action, ExplorerAction::Copy) {
             return request;
         }
-        let mut inner = self.inner.lock().unwrap();
-        let within_window = inner
-            .last_update
-            .is_some_and(|last_update| now.duration_since(last_update) <= COPY_AGGREGATION_WINDOW);
-        if within_window {
-            let mut combined = inner.paths.clone();
+        let same_selection = self.last_update.is_some_and(|last_update| {
+            starting_up || now.duration_since(last_update) <= COPY_AGGREGATION_WINDOW
+        });
+        if same_selection {
+            let mut combined = std::mem::take(&mut self.paths);
             combined.extend(request.paths);
             request.paths = combined;
         }
-        inner.paths = request.paths.clone();
-        inner.last_update = Some(now);
+        self.paths = request.paths.clone();
+        self.last_update = Some(now);
         request
+    }
+}
+
+struct SourceBatch {
+    paths: Vec<PathBuf>,
+    last_arrival: Instant,
+}
+
+/// Puts a Windows multi-selection back together: Explorer starts one process
+/// per item. While the app is starting up, items wait for its window to pump
+/// messages, so then the time between them says nothing.
+#[derive(Default)]
+struct ExplorerIntake {
+    copies: ExplorerCopyAggregation,
+    sources: Option<SourceBatch>,
+}
+
+impl ExplorerIntake {
+    /// Returns what is ready to run now, in order.
+    fn accept(
+        &mut self,
+        activation: ExplorerActivation,
+        arrived: Instant,
+        starting_up: bool,
+    ) -> Vec<ExplorerActivation> {
+        match activation {
+            ExplorerActivation::Request(request)
+                if matches!(request.action, ExplorerAction::SetSource) =>
+            {
+                if let Some(batch) = &mut self.sources {
+                    if starting_up
+                        || arrived.duration_since(batch.last_arrival) <= SOURCE_QUIET_TIME
+                    {
+                        batch.paths.extend(request.paths);
+                        batch.last_arrival = arrived;
+                        return Vec::new();
+                    }
+                }
+                let ready = self.take_sources();
+                self.sources = Some(SourceBatch {
+                    paths: request.paths,
+                    last_arrival: arrived,
+                });
+                ready
+            }
+            ExplorerActivation::Request(request) => {
+                let mut ready = self.take_sources();
+                ready.push(ExplorerActivation::Request(self.copies.merge_at(
+                    request,
+                    arrived,
+                    starting_up,
+                )));
+                ready
+            }
+            // One bad item must not split the rest of its selection.
+            other => vec![other],
+        }
+    }
+
+    fn quiet_time_left(&self, now: Instant) -> Option<Duration> {
+        self.sources
+            .as_ref()
+            .map(|batch| (batch.last_arrival + SOURCE_QUIET_TIME).saturating_duration_since(now))
+    }
+
+    fn flush_if_quiet(&mut self, now: Instant, starting_up: bool) -> Vec<ExplorerActivation> {
+        if starting_up {
+            if let Some(batch) = &mut self.sources {
+                batch.last_arrival = now;
+            }
+            return Vec::new();
+        }
+        if self.quiet_time_left(now) == Some(Duration::ZERO) {
+            self.take_sources()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// One request per volume: two cards selected together share no root.
+    fn take_sources(&mut self) -> Vec<ExplorerActivation> {
+        let mut requests: Vec<ExplorerRequest> = Vec::new();
+        for path in self.sources.take().map(|batch| batch.paths).unwrap_or_default() {
+            let volume = path.components().next();
+            match requests
+                .iter_mut()
+                .find(|request| request.paths[0].components().next() == volume)
+            {
+                Some(request) => request.paths.push(path),
+                None => requests.push(ExplorerRequest::new(
+                    ExplorerAction::SetSource,
+                    vec![path],
+                )),
+            }
+        }
+        requests
+            .into_iter()
+            .map(ExplorerActivation::Request)
+            .collect()
     }
 }
 
@@ -1294,11 +1454,18 @@ fn path_key(path: &Path) -> String {
         .to_owned()
 }
 
-fn explorer_action_requires_focus(action: &ExplorerAction) -> bool {
-    !matches!(action, ExplorerAction::Copy)
+/// Every launch brings the window up except Copy, which only fills the clipboard.
+fn launch_requires_focus(args: &[OsString]) -> bool {
+    !args
+        .windows(2)
+        .any(|pair| is_action_flag(&pair[0]) && pair[1] == OsStr::new("copy"))
 }
 
-pub fn prepare_explorer_activation(activation: ExplorerActivation) -> ExplorerActivation {
+fn is_action_flag(value: &OsStr) -> bool {
+    value == OsStr::new("--explorer-action") || value == OsStr::new("--finder-action")
+}
+
+fn prepare_explorer_activation(activation: ExplorerActivation) -> ExplorerActivation {
     match activation {
         ExplorerActivation::Request(request) => {
             let id = request.id.clone();
@@ -1595,10 +1762,7 @@ where
 
     while index < remaining.len() {
         match remaining[index].as_os_str() {
-            value
-                if value == OsStr::new("--explorer-action")
-                    || value == OsStr::new("--finder-action") =>
-            {
+            value if is_action_flag(value) => {
                 if action.is_some() {
                     return Err(ExplorerRequestError::new(
                         "Explorer action may only be specified once",
@@ -1637,13 +1801,7 @@ where
     let action = action.ok_or_else(|| ExplorerRequestError::new("Explorer action is missing"))?;
     validate_paths(&action, &paths)?;
 
-    Ok(ExplorerRequest {
-        id: uuid::Uuid::new_v4().to_string(),
-        action,
-        paths,
-        source_selection: None,
-        destination_path: None,
-    })
+    Ok(ExplorerRequest::new(action, paths))
 }
 
 /// Explorer passes a drive root as `"D:\"`, and Windows argument parsing reads
@@ -1663,9 +1821,7 @@ where
 {
     let args: Vec<OsString> = args.into_iter().collect();
     let is_explorer_invocation = args.iter().any(|arg| {
-        arg == OsStr::new("--explorer-action")
-            || arg == OsStr::new("--finder-action")
-            || arg == OsStr::new("--path")
+        is_action_flag(arg) || arg == OsStr::new("--path")
     });
     if !is_explorer_invocation {
         return ExplorerActivation::None;
@@ -1680,33 +1836,92 @@ where
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
-pub fn handle_secondary_instance(app: &AppHandle, args: Vec<String>) {
-    let activation = parse_explorer_activation(args.into_iter().map(OsString::from));
-    let activation = match activation {
-        ExplorerActivation::Request(request) => {
-            ExplorerActivation::Request(app.state::<ExplorerCopyAggregationState>().merge(request))
-        }
-        other => other,
-    };
-    let activation = prepare_explorer_activation(activation);
-    if matches!(activation, ExplorerActivation::None) {
-        return;
+/// The command line of one process start, with the time it reached this app.
+pub struct ExplorerLaunch {
+    args: Vec<OsString>,
+    arrived: Instant,
+}
+
+pub struct ExplorerLaunchQueue(Sender<ExplorerLaunch>);
+
+impl ExplorerLaunchQueue {
+    /// Only queues this process's own command line. A second instance exits
+    /// before the worker starts, so it never touches the clipboard or a card.
+    pub fn new(
+        startup_args: impl IntoIterator<Item = OsString>,
+    ) -> (Self, Receiver<ExplorerLaunch>) {
+        let (sender, launches) = mpsc::channel();
+        let queue = Self(sender);
+        queue.push(startup_args.into_iter().collect());
+        (queue, launches)
     }
 
-    let requires_focus = match &activation {
-        ExplorerActivation::Request(request) => explorer_action_requires_focus(&request.action),
-        ExplorerActivation::Error(_) => true,
-        ExplorerActivation::None => false,
-    };
-    if requires_focus {
+    fn push(&self, args: Vec<OsString>) {
+        let launch = ExplorerLaunch {
+            args,
+            arrived: Instant::now(),
+        };
+        if self.0.send(launch).is_err() {
+            eprintln!("Explorer worker is not running; launch request dropped");
+        }
+    }
+}
+
+/// Handles launches one at a time, away from the window thread: Paste walks
+/// the whole card before it starts.
+pub fn spawn_explorer_worker(app: AppHandle, launches: Receiver<ExplorerLaunch>) {
+    std::thread::spawn(move || {
+        let state = app.state::<ExplorerPendingState>();
+        let mut intake = ExplorerIntake::default();
+        loop {
+            let launch = match intake.quiet_time_left(Instant::now()) {
+                None => match launches.recv() {
+                    Ok(launch) => Some(launch),
+                    Err(_) => return,
+                },
+                Some(wait) => match launches.recv_timeout(wait) {
+                    Ok(launch) => Some(launch),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                },
+            };
+            let starting_up = !state.frontend_is_ready();
+            let ready = match launch {
+                Some(launch) => {
+                    let activation = parse_explorer_activation(launch.args);
+                    // Finder passes a whole selection to one process.
+                    if cfg!(windows) {
+                        intake.accept(activation, launch.arrived, starting_up)
+                    } else {
+                        vec![activation]
+                    }
+                }
+                None => intake.flush_if_quiet(Instant::now(), starting_up),
+            };
+            for activation in ready {
+                deliver(&app, &state, prepare_explorer_activation(activation));
+            }
+        }
+    });
+}
+
+fn deliver(app: &AppHandle, state: &ExplorerPendingState, activation: ExplorerActivation) {
+    if matches!(activation, ExplorerActivation::Error(_)) {
         focus_main_window(app);
     }
-    let state = app.state::<ExplorerPendingState>();
     let events = state.enqueue(activation);
-    if let Err(error) = emit_events(app, &state, events) {
+    if let Err(error) = emit_events(app, state, events) {
         eprintln!("Failed to forward Explorer activation: {error}");
     }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub fn handle_secondary_instance(app: &AppHandle, args: Vec<String>) {
+    let args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+    if launch_requires_focus(&args) {
+        focus_main_window(app);
+    }
+    app.state::<ExplorerLaunchQueue>().push(args);
 }
 
 #[tauri::command]
@@ -1752,7 +1967,6 @@ fn emit_events(
     Ok(())
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn focus_main_window(app: &AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
         return;
@@ -1845,6 +2059,7 @@ fn reject_filesystem_links(path: &Path) -> Result<(), ExplorerRequestError> {
 struct MemoryRegistry {
     values: Mutex<std::collections::HashMap<(String, String), String>>,
     fail_on_write: Option<usize>,
+    fail_on_inspect: Option<String>,
     writes: Mutex<usize>,
 }
 #[cfg(test)]
@@ -1859,6 +2074,9 @@ impl MemoryRegistry {
 #[cfg(test)]
 impl RegistryAccess for MemoryRegistry {
     fn key_exists(&self, key: &str) -> Result<bool, RegistryAccessError> {
+        if self.fail_on_inspect.as_deref() == Some(key) {
+            return Err(RegistryAccessError::Other("simulated denial".into()));
+        }
         Ok(self
             .values
             .lock()
@@ -1929,15 +2147,17 @@ impl Drop for TestRegistryNamespace {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_file_drop_payload, build_registry_command, explorer_action_requires_focus,
-        explorer_menus, explorer_verbs, install_with_registry, parse_explorer_activation,
-        parse_explorer_request, prepare_request_with_clipboard, uninstall_with_registry,
+        build_file_drop_payload, build_registry_command, explorer_menus, explorer_verbs,
+        install_with_registry, integration_status_with_registry, launch_requires_focus,
+        owned_registry_keys, parse_explorer_activation, parse_explorer_request,
+        prepare_request_with_clipboard, uninstall_with_registry,
         validate_paste_destination_with_probe, ExplorerAction, ExplorerActivation,
-        ExplorerCopyAggregationState, ExplorerEvent, ExplorerPendingState, MemoryFileDropClipboard,
-        MemoryRegistry, RegistryAccess, RegistryScope,
+        ExplorerCopyAggregation, ExplorerEvent, ExplorerIntake, ExplorerLaunchQueue,
+        ExplorerPendingState, ExplorerRequest, MemoryFileDropClipboard, MemoryRegistry,
+        RegistryAccess, RegistryScope, SOURCE_QUIET_TIME,
     };
     #[cfg(windows)]
-    use super::{integration_status_with_registry, NativeFileDropClipboard, TestRegistryNamespace};
+    use super::{NativeFileDropClipboard, TestRegistryNamespace};
     use std::ffi::OsString;
     use std::fs;
     use std::path::Path;
@@ -2192,13 +2412,168 @@ mod tests {
     }
 
     #[test]
-    fn copy_is_the_only_valid_action_that_does_not_require_window_focus() {
-        assert!(!explorer_action_requires_focus(&ExplorerAction::Copy));
-        assert!(explorer_action_requires_focus(&ExplorerAction::Paste));
-        assert!(explorer_action_requires_focus(&ExplorerAction::SetSource));
-        assert!(explorer_action_requires_focus(
-            &ExplorerAction::SetDestination
+    fn copy_is_the_only_launch_that_does_not_bring_up_the_window() {
+        let path = Path::new("copy");
+        assert!(!launch_requires_focus(&explorer_args("copy", &[path])));
+        assert!(!launch_requires_focus(&finder_args("copy", &[path])));
+        for action in ["paste", "set-source", "set-destination"] {
+            assert!(launch_requires_focus(&explorer_args(action, &[path])));
+        }
+        // An ordinary second launch, e.g. the desktop shortcut.
+        assert!(launch_requires_focus(&[OsString::from("OffloadKit.exe")]));
+    }
+
+    fn source_request(path: &str) -> ExplorerActivation {
+        ExplorerActivation::Request(ExplorerRequest::new(
+            ExplorerAction::SetSource,
+            vec![path.into()],
+        ))
+    }
+
+    fn paths_of(activations: &[ExplorerActivation]) -> Vec<Vec<std::path::PathBuf>> {
+        activations
+            .iter()
+            .map(|activation| match activation {
+                ExplorerActivation::Request(request) => request.paths.clone(),
+                other => panic!("expected request, got {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn multi_selected_source_is_emitted_once_after_the_selection_goes_quiet() {
+        let mut intake = ExplorerIntake::default();
+        let start = std::time::Instant::now();
+        let gap = SOURCE_QUIET_TIME / 2;
+
+        assert!(intake.quiet_time_left(start).is_none());
+        for (index, name) in ["/card/a", "/card/b", "/card/c"].into_iter().enumerate() {
+            let arrived = start + gap * index as u32;
+            assert!(intake
+                .accept(source_request(name), arrived, false)
+                .is_empty());
+            assert!(intake.flush_if_quiet(arrived + gap, false).is_empty());
+        }
+        let quiet = start + gap * 2 + SOURCE_QUIET_TIME;
+        assert_eq!(intake.quiet_time_left(quiet), Some(std::time::Duration::ZERO));
+        let ready = intake.flush_if_quiet(quiet, false);
+
+        assert_eq!(
+            paths_of(&ready),
+            [["/card/a", "/card/b", "/card/c"].map(std::path::PathBuf::from)]
+        );
+        assert!(intake.quiet_time_left(quiet).is_none());
+    }
+
+    #[test]
+    fn separate_source_requests_and_other_actions_do_not_join_the_batch() {
+        let mut intake = ExplorerIntake::default();
+        let start = std::time::Instant::now();
+        intake.accept(source_request("/card/a"), start, false);
+
+        // Queued behind a long Paste: handled late, but it arrived much later.
+        let later = start + SOURCE_QUIET_TIME * 2;
+        let first = intake.accept(source_request("/card/b"), later, false);
+        let error = intake.accept(
+            ExplorerActivation::Error(super::ExplorerErrorPayload {
+                id: "bad-item".into(),
+                message: "bad".into(),
+            }),
+            later,
+            false,
+        );
+        let destination = ExplorerActivation::Request(ExplorerRequest::new(
+            ExplorerAction::SetDestination,
+            vec!["/backup".into()],
         ));
+        let flushed = intake.accept(destination, later, false);
+
+        assert_eq!(paths_of(&first), [[Path::new("/card/a")]]);
+        assert!(matches!(error[..], [ExplorerActivation::Error(_)]));
+        assert_eq!(
+            paths_of(&flushed),
+            [[Path::new("/card/b")], [Path::new("/backup")]]
+        );
+    }
+
+    #[test]
+    fn a_selection_is_kept_together_while_the_app_is_starting_up() {
+        let mut intake = ExplorerIntake::default();
+        let start = std::time::Instant::now();
+        let slow = start + std::time::Duration::from_secs(10);
+        intake.accept(source_request("/card/a"), start, true);
+        assert!(intake.flush_if_quiet(slow, true).is_empty());
+        intake.accept(source_request("/card/b"), slow, true);
+        assert_eq!(
+            paths_of(&intake.flush_if_quiet(slow + SOURCE_QUIET_TIME, false)),
+            [[Path::new("/card/a"), Path::new("/card/b")]]
+        );
+
+        let copy = |path: &str| {
+            ExplorerActivation::Request(ExplorerRequest::new(
+                ExplorerAction::Copy,
+                vec![path.into()],
+            ))
+        };
+        intake.accept(copy("/card/a"), start, true);
+        assert_eq!(
+            paths_of(&intake.accept(copy("/card/b"), slow, true)),
+            [[Path::new("/card/a"), Path::new("/card/b")]]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn two_cards_selected_together_become_one_source_each() {
+        let mut intake = ExplorerIntake::default();
+        let start = std::time::Instant::now();
+        for path in [r"E:\", r"F:\", r"E:\DCIM"] {
+            intake.accept(source_request(path), start, false);
+        }
+
+        let ready = intake.flush_if_quiet(start + SOURCE_QUIET_TIME, false);
+
+        assert_eq!(
+            paths_of(&ready),
+            [
+                vec![Path::new(r"E:\"), Path::new(r"E:\DCIM")],
+                vec![Path::new(r"F:\")]
+            ]
+        );
+    }
+
+    #[test]
+    fn launches_only_wait_in_the_queue_until_the_worker_takes_them() {
+        let missing = Path::new("/definitely/missing");
+        let (queue, launches) = ExplorerLaunchQueue::new(explorer_args("paste", &[missing]));
+        queue.push(explorer_args("copy", &[missing]));
+
+        let startup = launches.try_recv().unwrap();
+        let second = launches.try_recv().unwrap();
+
+        assert_eq!(startup.args, explorer_args("paste", &[missing]));
+        assert_eq!(second.args, explorer_args("copy", &[missing]));
+        assert!(matches!(
+            parse_explorer_activation(startup.args),
+            ExplorerActivation::Error(_)
+        ));
+    }
+
+    #[test]
+    fn startup_error_reaches_the_frontend_whichever_side_is_ready_first() {
+        let error = || {
+            ExplorerActivation::Error(super::ExplorerErrorPayload {
+                id: "startup".into(),
+                message: "bad path".into(),
+            })
+        };
+        let prepared_first = ExplorerPendingState::default();
+        assert!(prepared_first.enqueue(error()).is_empty());
+        assert_eq!(prepared_first.mark_frontend_ready().len(), 1);
+
+        let frontend_first = ExplorerPendingState::default();
+        assert!(frontend_first.mark_frontend_ready().is_empty());
+        assert_eq!(frontend_first.enqueue(error()).len(), 1);
     }
 
     #[test]
@@ -2211,12 +2586,16 @@ mod tests {
         let first = parse_explorer_request(explorer_args("copy", &[&first_path])).unwrap();
         let second = parse_explorer_request(explorer_args("copy", &[&second_path])).unwrap();
         let later = parse_explorer_request(explorer_args("copy", &[&second_path])).unwrap();
-        let state = ExplorerCopyAggregationState::default();
+        let mut state = ExplorerCopyAggregation::default();
         let started = std::time::Instant::now();
 
-        let first = state.merge_at(first, started);
-        let combined = state.merge_at(second, started + std::time::Duration::from_millis(50));
-        let reset = state.merge_at(later, started + std::time::Duration::from_secs(5));
+        let first = state.merge_at(first, started, false);
+        let combined = state.merge_at(
+            second,
+            started + std::time::Duration::from_millis(50),
+            false,
+        );
+        let reset = state.merge_at(later, started + std::time::Duration::from_secs(5), false);
 
         assert_eq!(first.paths, vec![first_path.clone()]);
         assert_eq!(combined.paths, vec![first_path, second_path.clone()]);
@@ -2326,7 +2705,7 @@ mod tests {
         let target = temp.path().join("target");
         let link = temp.path().join("link");
         fs::create_dir(&target).unwrap();
-        create_dir_link(&target, &link);
+        crate::path_safety::link_dir(&target, &link);
 
         let error = parse_explorer_request(explorer_args("set-source", &[&link])).unwrap_err();
 
@@ -2400,7 +2779,8 @@ mod tests {
             ExplorerActivation::Request(request) => request.id.clone(),
             _ => panic!("expected request"),
         };
-        let state = ExplorerPendingState::new(activation);
+        let state = ExplorerPendingState::default();
+        assert!(state.enqueue(activation).is_empty());
 
         assert_eq!(state.pending_request_count(), 1);
         let events = state.mark_frontend_ready();
@@ -2435,6 +2815,71 @@ mod tests {
         assert!(menus.contains(&r"Software\Classes\*\shell\OffloadKit"));
         assert!(menus.contains(&r"Software\Classes\Directory\shell\OffloadKit"));
         assert!(menus.contains(&r"Software\Classes\Directory\Background\shell\OffloadKit"));
+        assert!(menus.contains(&r"Software\Classes\Drive\shell\OffloadKit"));
+    }
+
+    #[test]
+    fn multi_select_verbs_and_menus_stay_visible_above_fifteen_items() {
+        let registry = MemoryRegistry::default();
+        let scope = RegistryScope::new(r"Software\OffloadKit\Phase13AFake");
+        install_with_registry(&registry, &scope, Path::new(r"C:\OffloadKit\OffloadKit.exe"))
+            .unwrap();
+        let model = |key: &str| {
+            registry
+                .get_string(&scope.qualify(key), Some("MultiSelectModel"))
+                .unwrap()
+        };
+
+        for menu in explorer_menus() {
+            assert_eq!(model(menu.key), "Player");
+        }
+        for verb in explorer_verbs() {
+            let expected = if verb.single_selection {
+                "Single"
+            } else {
+                "Player"
+            };
+            assert_eq!(model(verb.key), expected);
+        }
+    }
+
+    #[test]
+    fn status_reports_an_old_or_incomplete_menu_as_installed_but_unhealthy() {
+        let registry = MemoryRegistry::default();
+        let scope = RegistryScope::new(r"Software\OffloadKit\Phase13AFake");
+        let executable = Path::new(r"C:\OffloadKit\OffloadKit.exe");
+        let status = |executable| {
+            let status = integration_status_with_registry(&registry, &scope, executable).unwrap();
+            (status.installed, status.healthy)
+        };
+        assert_eq!(status(executable), (false, false));
+        install_with_registry(&registry, &scope, executable).unwrap();
+        assert_eq!(status(executable), (true, true));
+
+        assert_eq!(
+            status(Path::new(r"D:\Moved\OffloadKit.exe")),
+            (true, false)
+        );
+        registry
+            .delete_tree(&scope.qualify(r"Software\Classes\Drive\shell\OffloadKit"))
+            .unwrap();
+        assert_eq!(status(executable), (true, false));
+    }
+
+    #[test]
+    fn uninstaller_hook_removes_exactly_the_keys_the_app_owns() {
+        let hook = include_str!("../windows/installer-hooks.nsh");
+        let mut removed: Vec<&str> = hook
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("DeleteRegKey HKCU \""))
+            .map(|key| key.trim_end_matches('"'))
+            .collect();
+        let mut owned: Vec<&str> = owned_registry_keys().collect();
+        removed.sort_unstable();
+        owned.sort_unstable();
+
+        assert_eq!(removed, owned);
+        assert_eq!(hook.matches("DeleteReg").count(), owned.len());
     }
 
     #[test]
@@ -2605,7 +3050,7 @@ mod tests {
             integration_status_with_registry(&namespace.registry, &namespace.scope, executable)
                 .unwrap();
 
-        assert!(!status.installed);
+        assert!(status.installed);
         assert!(!status.healthy);
         assert_eq!(status.matching_commands, 8);
     }
@@ -2625,6 +3070,22 @@ mod tests {
         for menu in explorer_menus() {
             assert!(!registry.key_exists(&scope.qualify(menu.key)).unwrap());
         }
+    }
+
+    #[test]
+    fn install_that_cannot_inspect_a_key_rolls_back_too() {
+        let scope = RegistryScope::new("Software\\OffloadKit\\Phase13AFake");
+        let registry = MemoryRegistry {
+            fail_on_inspect: Some(scope.qualify(explorer_verbs()[2].key)),
+            ..MemoryRegistry::default()
+        };
+
+        let error =
+            install_with_registry(&registry, &scope, Path::new(r"C:\OffloadKit\OffloadKit.exe"))
+                .unwrap_err();
+
+        assert!(error.message.contains("rolled back"));
+        assert!(registry.values.lock().unwrap().is_empty());
     }
 
     #[cfg(windows)]
@@ -2652,15 +3113,5 @@ mod tests {
             namespace.registry.get_string(&unrelated, None).unwrap(),
             "Keep me"
         );
-    }
-
-    #[cfg(windows)]
-    fn create_dir_link(target: &Path, link: &Path) {
-        std::os::windows::fs::symlink_dir(target, link).unwrap();
-    }
-
-    #[cfg(unix)]
-    fn create_dir_link(target: &Path, link: &Path) {
-        std::os::unix::fs::symlink(target, link).unwrap();
     }
 }

@@ -16,7 +16,10 @@ use crate::reports::{self, ReportRequest};
 use crate::source_selection::SourceSelection;
 use crate::transfer_log::{self, TransferLogEntry};
 
-#[tauri::command]
+// `(async)` runs a command on a worker thread. A plain `#[tauri::command]` runs
+// on the window's own thread, which freezes the app while a disk is busy.
+
+#[tauri::command(async)]
 pub fn list_disks() -> Vec<DiskInfo> {
     enumerate_disks()
 }
@@ -25,7 +28,7 @@ pub fn list_disks() -> Vec<DiskInfo> {
 /// number / macOS Volume UUID), or `None` if it can't be determined --
 /// powers Resume's Source Index check by letting the frontend compare
 /// "what's plugged in now" against what a job recorded at its original start.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_volume_signature(path: String) -> Option<String> {
     crate::disks::volume_signature(&path)
 }
@@ -40,6 +43,16 @@ pub fn cancel_copy(registry: State<JobRegistry>, job_id: String) -> bool {
 #[tauri::command]
 pub fn resolve_broken_media(registry: State<JobRegistry>, job_id: String, proceed: bool) {
     registry.resolve_broken_media(&job_id, proceed);
+}
+
+/// Two jobs writing one folder would leave one set of files and report two
+/// copies.
+fn repeated_destination(destinations: &[String]) -> Option<&String> {
+    let mut seen = std::collections::HashSet::new();
+    destinations.iter().find(|destination| {
+        let path = std::fs::canonicalize(destination).unwrap_or_else(|_| PathBuf::from(destination));
+        !seen.insert(crate::dedup::name_key(&path))
+    })
 }
 
 #[derive(serde::Deserialize)]
@@ -60,11 +73,16 @@ pub struct StartTransferGroupRequest {
     create_per_file_mhl: bool,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn start_transfer_group(
     app_handle: AppHandle,
     request: StartTransferGroupRequest,
 ) -> Result<String, String> {
+    if let Some(repeated) = repeated_destination(&request.destinations) {
+        return Err(format!(
+            "Thư mục đích {repeated} được chọn hai lần. Mỗi đích phải là một thư mục khác nhau."
+        ));
+    }
     let source = PathBuf::from(request.source);
     let source_selection = request
         .selected_paths
@@ -107,6 +125,12 @@ pub fn start_media_scan(app_handle: AppHandle, folder: String) -> String {
     media_scan::start_media_scan(app_handle, PathBuf::from(folder))
 }
 
+/// Stops a media scan the user has closed, so it no longer reads the card.
+#[tauri::command]
+pub fn cancel_media_scan(scan_id: String) {
+    media_scan::cancel_media_scan(&scan_id);
+}
+
 #[tauri::command]
 pub fn save_preset(app_handle: AppHandle, preset: Preset) -> Result<(), String> {
     presets::save_preset(&app_handle, &preset).map_err(|e| e.to_string())
@@ -122,31 +146,31 @@ pub fn delete_preset(app_handle: AppHandle, name: String) -> Result<(), String> 
     presets::delete_preset(&app_handle, &name).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_transfer_logs(app_handle: AppHandle) -> Result<Vec<TransferLogEntry>, String> {
     transfer_log::list_logs(&app_handle).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn eject_disk(mount_point: String) -> Result<(), String> {
     eject::eject_disk(&mount_point).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn rename_disk(mount_point: String, label: String) -> Result<(), String> {
     crate::volume_rename::rename_volume(&mount_point, &label).map_err(|e| e.to_string())
 }
 
 /// Maps `unc_path` to `drive_letter` with `net use`. No password is accepted
 /// or stored; Windows uses the signed-in user's credentials.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn map_network_drive(drive_letter: String, unc_path: String) -> Result<(), String> {
     crate::network_drive::map_network_drive(&drive_letter, &unc_path)
 }
 
-/// Disconnects a previously mapped drive letter. The system drive is rejected
-/// before `net use` runs.
-#[tauri::command]
+/// Disconnects a previously mapped drive letter. Refused for the system drive
+/// and while files on the drive are open.
+#[tauri::command(async)]
 pub fn disconnect_network_drive(drive_letter: String) -> Result<(), String> {
     crate::network_drive::disconnect_network_drive(&drive_letter)
 }
@@ -161,26 +185,32 @@ pub fn set_queue_mode(registry: State<JobRegistry>, mode: QueueMode) {
     registry.set_queue_mode(mode);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn generate_report(app_handle: AppHandle, request: ReportRequest) -> Result<String, String> {
     let all_logs = transfer_log::list_logs(&app_handle).map_err(|e| e.to_string())?;
     let entries: Vec<TransferLogEntry> = request
         .job_ids
         .iter()
-        .filter_map(|id| all_logs.iter().find(|log| &log.job_id == id).cloned())
-        .collect();
+        .map(|id| {
+            all_logs
+                .iter()
+                .find(|log| &log.job_id == id)
+                .cloned()
+                .ok_or_else(|| format!("Không tìm thấy nhật ký của lượt truyền {id}."))
+        })
+        .collect::<Result<_, _>>()?;
     let path = reports::save_report(&app_handle, &entries, &request).map_err(|e| e.to_string())?;
     Ok(path.display().to_string())
 }
 
 /// Verifies one `.mhl` file against the real files on disk, without running
 /// a transfer -- the "double-click an MHL to verify it" action.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn verify_mhl(path: String) -> Result<MhlVerifyReport, String> {
     mhl::verify_mhl_file(&PathBuf::from(path)).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn plan_mhl_repair(
     mhl_path: String,
     relative_path: String,
@@ -195,7 +225,7 @@ pub fn plan_mhl_repair(
     .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn repair_mhl_entry(
     mhl_path: String,
     relative_path: String,
@@ -213,7 +243,22 @@ pub fn repair_mhl_entry(
 
 /// Verifies every `.mhl` file found directly inside `folder` -- the "verify
 /// all MHLs on this drive/folder" batch action.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn verify_mhls_in_folder(folder: String) -> Result<Vec<MhlVerifyReport>, String> {
     mhl::verify_mhls_in_folder(&PathBuf::from(folder)).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_folder_written_two_ways_is_a_repeated_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().display().to_string();
+        let inner = dir.path().join("inner").display().to_string();
+        let same = dir.path().join(".").display().to_string();
+        assert!(repeated_destination(&[path.clone(), inner]).is_none());
+        assert_eq!(repeated_destination(&[path, same.clone()]), Some(&same));
+    }
 }

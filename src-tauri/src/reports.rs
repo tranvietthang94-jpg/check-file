@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -40,9 +40,10 @@ pub struct ReportRequest {
     /// an `<img>` tag -- the caller is responsible for encoding it, so this
     /// module never needs to know an image format.
     pub logo_data_url: Option<String>,
-    /// Re-extracts a thumbnail for every successfully-transferred clip
-    /// still present at its destination. Off by default since it can be
-    /// slow (spawns ffmpeg per file) for a large card.
+    /// Re-extracts a thumbnail for every checksummed or skipped clip still
+    /// present at its destination (a size-only transfer's log doesn't name the
+    /// files it copied). Off by default since it can be slow (spawns ffmpeg
+    /// per file) for a large card.
     pub include_thumbnails: bool,
     /// `#[serde(default)]` so a request saved before CSV/PDF/JSON existed
     /// still renders the HTML report.
@@ -88,6 +89,22 @@ struct Summary {
     clips: u64,
     bytes: u64,
     failed: usize,
+    missing: usize,
+    move_delete_failed: usize,
+    broken_media: usize,
+    stopped: usize,
+}
+
+impl Summary {
+    fn problems(&self) -> [(&'static str, usize); 5] {
+        [
+            ("Failed", self.failed),
+            ("Missing", self.missing),
+            ("Move-delete failed", self.move_delete_failed),
+            ("0-byte clips", self.broken_media),
+            ("Stopped transfers", self.stopped),
+        ]
+    }
 }
 
 fn summarize(entries: &[TransferLogEntry]) -> Summary {
@@ -96,12 +113,21 @@ fn summarize(entries: &[TransferLogEntry]) -> Summary {
     let mut clips = 0u64;
     let mut bytes = 0u64;
     let mut failed = 0usize;
+    let mut missing = 0usize;
+    let mut move_delete_failed = 0usize;
+    let mut broken_media = HashSet::new();
+    let mut stopped = 0usize;
     for e in entries {
         sources.insert(&e.source);
         destinations.insert(&e.destination);
         clips += e.files_copied;
         bytes += e.bytes_copied;
         failed += e.failed_files.len();
+        missing += e.missing_files.len();
+        move_delete_failed += e.move_delete_failed.len();
+        // Source-side, so each destination of one card lists the same clips.
+        broken_media.extend(e.broken_media_files.iter().map(|path| (&e.source, path)));
+        stopped += usize::from(e.cancelled);
     }
     Summary {
         sources: sources.len(),
@@ -109,6 +135,10 @@ fn summarize(entries: &[TransferLogEntry]) -> Summary {
         clips,
         bytes,
         failed,
+        missing,
+        move_delete_failed,
+        broken_media: broken_media.len(),
+        stopped,
     }
 }
 
@@ -146,14 +176,16 @@ fn clip_refs(entries: &[TransferLogEntry]) -> Vec<ClipRef<'_>> {
 }
 
 fn render_summary(summary: &Summary) -> String {
-    let failed_stat = if summary.failed > 0 {
-        format!(
-            r#"<div class="stat stat-failed"><span class="stat-value">{}</span><span class="stat-label">Failed</span></div>"#,
-            summary.failed
-        )
-    } else {
-        String::new()
-    };
+    let problem_stats: String = summary
+        .problems()
+        .iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(label, count)| {
+            format!(
+                r#"<div class="stat stat-failed"><span class="stat-value">{count}</span><span class="stat-label">{label}</span></div>"#
+            )
+        })
+        .collect();
     format!(
         r#"<section class="summary">
   <h2>Summary</h2>
@@ -162,7 +194,7 @@ fn render_summary(summary: &Summary) -> String {
     <div class="stat"><span class="stat-value">{destinations}</span><span class="stat-label">Destinations</span></div>
     <div class="stat"><span class="stat-value">{clips}</span><span class="stat-label">Clips</span></div>
     <div class="stat"><span class="stat-value">{bytes}</span><span class="stat-label">Total Size</span></div>
-    {failed_stat}
+    {problem_stats}
   </div>
 </section>"#,
         sources = summary.sources,
@@ -224,6 +256,9 @@ fn verification_label(e: &TransferLogEntry) -> &'static str {
 
 fn render_issue_summary(e: &TransferLogEntry) -> String {
     let mut parts = Vec::new();
+    if e.cancelled {
+        parts.push(r#"<span class="badge badge-failed">Stopped, incomplete</span>"#.to_string());
+    }
     if !e.failed_files.is_empty() {
         parts.push(format!(
             r#"<span class="badge badge-failed">{} failed</span>"#,
@@ -260,6 +295,12 @@ fn render_issue_summary(e: &TransferLogEntry) -> String {
             e.missing_files.len()
         ));
     }
+    if !e.broken_media_files.is_empty() {
+        parts.push(format!(
+            r#"<span class="badge badge-failed">{} 0-byte</span>"#,
+            e.broken_media_files.len()
+        ));
+    }
     if parts.is_empty() {
         r#"<span class="muted">None</span>"#.to_string()
     } else {
@@ -278,6 +319,7 @@ fn render_files_section(entries: &[TransferLogEntry]) -> String {
                 || !e.renamed_files.is_empty()
                 || !e.move_delete_failed.is_empty()
                 || !e.missing_files.is_empty()
+                || !e.broken_media_files.is_empty()
         })
         .map(|e| {
             let failed: String = e
@@ -328,8 +370,18 @@ fn render_files_section(entries: &[TransferLogEntry]) -> String {
                     )
                 })
                 .collect();
+            let broken: String = e
+                .broken_media_files
+                .iter()
+                .map(|path| {
+                    format!(
+                        "<li><span class=\"badge badge-failed\">0-byte</span> {}</li>",
+                        escape_html(path)
+                    )
+                })
+                .collect();
             format!(
-                "<h3>{}</h3><ul class=\"file-list\">{failed}{skipped}{renamed}{move_delete_failed}{missing}</ul>",
+                "<h3>{}</h3><ul class=\"file-list\">{failed}{skipped}{renamed}{move_delete_failed}{missing}{broken}</ul>",
                 escape_html(&e.source_name)
             )
         })
@@ -422,8 +474,7 @@ const STYLE: &str = r#"
 "#;
 
 /// Builds a self-contained HTML report (inline CSS, embedded base64 images)
-/// from a set of Transfer Logs. HTML keeps the full Vietnamese text. PDF is a
-/// separate Helvetica summary because that built-in font cannot draw Vietnamese.
+/// from a set of Transfer Logs. The PDF is a separate, shorter text summary.
 pub fn generate_report_html(
     entries: &[TransferLogEntry],
     request: &ReportRequest,
@@ -583,14 +634,27 @@ fn append_csv_row(
     csv.push('\n');
 }
 
-/// UTF-8 CSV with a leading BOM so Excel keeps non-ASCII paths intact.
+/// UTF-8 CSV with a leading BOM so Excel keeps non-ASCII paths intact. Every
+/// transfer starts with one row for the whole job (no relative path): a
+/// size-only transfer has no other record of what it copied, and a stopped one
+/// must not look complete.
 pub fn generate_report_csv(entries: &[TransferLogEntry]) -> String {
     let mut csv = String::from("\u{feff}");
     csv.push_str(
         "source_name,source,destination,relative_path,status,checksum,algorithm,message,started_at,finished_at\n",
     );
     for entry in entries {
-        let mut rows = 0usize;
+        let status = match document_status(std::slice::from_ref(entry)) {
+            "CompletedWithoutErrors" => "Completed",
+            other => other,
+        };
+        let message = format!(
+            "{} file(s) copied, {}, {}",
+            entry.files_copied,
+            format_bytes(entry.bytes_copied),
+            verification_label(entry)
+        );
+        append_csv_row(&mut csv, entry, "", status, "", "", &message);
         for file in &entry.verified_files {
             append_csv_row(
                 &mut csv,
@@ -601,11 +665,9 @@ pub fn generate_report_csv(entries: &[TransferLogEntry]) -> String {
                 hash_key(file.algorithm),
                 "",
             );
-            rows += 1;
         }
         for file in &entry.skipped_files {
             append_csv_row(&mut csv, entry, &file.path, "Skipped", "", "", "");
-            rows += 1;
         }
         for file in &entry.renamed_files {
             append_csv_row(
@@ -617,27 +679,26 @@ pub fn generate_report_csv(entries: &[TransferLogEntry]) -> String {
                 "",
                 &file.original_path,
             );
-            rows += 1;
         }
         for file in &entry.failed_files {
             append_csv_row(&mut csv, entry, &file.path, "Failed", "", "", &file.message);
-            rows += 1;
         }
         for file in &entry.move_delete_failed {
             append_csv_row(&mut csv, entry, &file.path, "Failed", "", "", &file.message);
-            rows += 1;
         }
         for path in &entry.missing_files {
             append_csv_row(&mut csv, entry, path, "Missing", "", "", "");
-            rows += 1;
         }
-        if rows == 0 {
-            let status = if entry.cancelled {
-                "Cancelled"
-            } else {
-                "Completed"
-            };
-            append_csv_row(&mut csv, entry, "", status, "", "", "");
+        for path in &entry.broken_media_files {
+            append_csv_row(
+                &mut csv,
+                entry,
+                path,
+                "BrokenMedia",
+                "",
+                "",
+                "0-byte file on the source",
+            );
         }
     }
     csv
@@ -648,6 +709,7 @@ struct TransferLogDocument {
     project: ReportProject,
     sources: Vec<ReportSource>,
     destinations: Vec<ReportDestination>,
+    transfers: Vec<ReportTransfer>,
     files: Vec<ReportFile>,
     summary: ReportSummary,
 }
@@ -672,6 +734,18 @@ struct ReportSource {
 struct ReportDestination {
     name: String,
     path: String,
+}
+
+/// One log entry. The only place a size-only transfer's copies are counted:
+/// its log doesn't name them, so they can't appear in `files`.
+#[derive(Serialize)]
+struct ReportTransfer {
+    source: String,
+    destination: String,
+    status: String,
+    verification: String,
+    files_copied: u64,
+    bytes_copied: u64,
 }
 
 #[derive(Serialize)]
@@ -700,15 +774,28 @@ fn destination_label(path: &str) -> String {
         .unwrap_or_else(|| path.to_string())
 }
 
-fn entry_elapsed_seconds(entry: &TransferLogEntry) -> f64 {
-    let start = chrono::DateTime::parse_from_rfc3339(&entry.started_at).ok();
-    let end = chrono::DateTime::parse_from_rfc3339(&entry.finished_at).ok();
-    match (start, end) {
-        (Some(start), Some(end)) => {
-            end.signed_duration_since(start).num_milliseconds().max(0) as f64 / 1000.0
+/// Time during which at least one transfer ran. Parallel destinations overlap,
+/// so their times are merged instead of added.
+fn elapsed_seconds(entries: &[TransferLogEntry]) -> f64 {
+    let mut ranges: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| {
+            let start = chrono::DateTime::parse_from_rfc3339(&entry.started_at).ok()?;
+            let end = chrono::DateTime::parse_from_rfc3339(&entry.finished_at).ok()?;
+            Some((start, end))
+        })
+        .collect();
+    ranges.sort();
+    let mut milliseconds = 0;
+    let mut covered_until = None;
+    for (start, end) in ranges {
+        let from = covered_until.map_or(start, |covered| start.max(covered));
+        if end > from {
+            milliseconds += end.signed_duration_since(from).num_milliseconds();
+            covered_until = Some(end);
         }
-        _ => 0.0,
     }
+    milliseconds as f64 / 1000.0
 }
 
 fn document_status(entries: &[TransferLogEntry]) -> &'static str {
@@ -728,7 +815,7 @@ fn document_status(entries: &[TransferLogEntry]) -> &'static str {
 }
 
 /// JSON shaped like the researched `transfer_log.json`: project, sources,
-/// destinations, files, and summary. Per-file byte size and modified time are
+/// destinations, files, and summary, plus one `transfers` item per log entry. Per-file byte size and modified time are
 /// not stored on a transfer log, so those fields stay zero / null instead of
 /// being invented.
 pub fn generate_report_json(entries: &[TransferLogEntry], request: &ReportRequest) -> String {
@@ -739,18 +826,36 @@ pub fn generate_report_json(entries: &[TransferLogEntry], request: &ReportReques
     };
     let mut sources: Vec<ReportSource> = Vec::new();
     let mut destinations: Vec<ReportDestination> = Vec::new();
+    let mut transfers = Vec::new();
     let mut files = Vec::new();
-    let mut elapsed = 0.0;
+    let elapsed = elapsed_seconds(entries);
     let mut bytes = 0u64;
+    // What each card read (one source at one start time) already added to its
+    // source: parallel destinations share that read.
+    let mut counted: HashMap<(&str, &str), (u64, u64)> = HashMap::new();
     for entry in entries {
-        elapsed += entry_elapsed_seconds(entry);
         bytes += entry.bytes_copied;
+        let (counted_files, counted_bytes) = counted
+            .entry((&entry.source, &entry.started_at))
+            .or_default();
+        let new_files = entry.files_copied.saturating_sub(*counted_files);
+        let new_bytes = entry.bytes_copied.saturating_sub(*counted_bytes);
+        *counted_files += new_files;
+        *counted_bytes += new_bytes;
+        transfers.push(ReportTransfer {
+            source: entry.source.clone(),
+            destination: entry.destination.clone(),
+            status: document_status(std::slice::from_ref(entry)).to_string(),
+            verification: verification_label(entry).to_string(),
+            files_copied: entry.files_copied,
+            bytes_copied: entry.bytes_copied,
+        });
         if let Some(source) = sources
             .iter_mut()
             .find(|source| source.path == entry.source)
         {
-            source.total_files += entry.files_copied;
-            source.total_bytes += entry.bytes_copied;
+            source.total_files += new_files;
+            source.total_bytes += new_bytes;
         } else {
             sources.push(ReportSource {
                 name: entry.source_name.clone(),
@@ -794,6 +899,9 @@ pub fn generate_report_json(entries: &[TransferLogEntry], request: &ReportReques
         for path in &entry.missing_files {
             files.push(report_file(path, "Missing", BTreeMap::new()));
         }
+        for path in &entry.broken_media_files {
+            files.push(report_file(path, "BrokenMedia", BTreeMap::new()));
+        }
     }
     let average = if elapsed > 0.0 {
         (bytes as f64) / 1_000_000.0 / elapsed
@@ -809,6 +917,7 @@ pub fn generate_report_json(entries: &[TransferLogEntry], request: &ReportReques
         },
         sources,
         destinations,
+        transfers,
         files,
         summary: ReportSummary {
             status: document_status(entries).to_string(),
@@ -831,24 +940,43 @@ fn report_file(path: &str, status: &str, hashes: BTreeMap<String, String>) -> Re
     }
 }
 
+const PDF_FONT_SIZE: i32 = 11;
+const PDF_MARGIN: i32 = 48;
+const PDF_PAGE_WIDTH: i32 = 612;
+
+/// The glyph drawn for `character` and the code point it stands for: `?` when
+/// the font can't draw it, `None` when not even that is possible.
+fn pdf_glyph(font: &crate::pdf_font::EmbeddedFont, character: char) -> Option<(u16, u32)> {
+    [character as u32, '?' as u32]
+        .into_iter()
+        .map(|codepoint| (font.glyph_id(codepoint), codepoint))
+        .find(|(glyph, _)| *glyph != 0)
+}
+
 fn wrap_pdf_line(line: &str) -> Vec<String> {
-    const WIDTH: usize = 90;
-    if line.chars().count() <= WIDTH {
-        return vec![line.to_string()];
-    }
+    // Glyph widths are in thousandths of the font size.
+    const MAX_WIDTH: i32 = (PDF_PAGE_WIDTH - 2 * PDF_MARGIN) * 1000 / PDF_FONT_SIZE;
+    let font = noto_sans();
     let mut lines = Vec::new();
     let mut current = String::new();
+    let mut width = 0;
     for ch in line.chars() {
-        current.push(ch);
-        if current.chars().count() >= WIDTH {
+        let advance = pdf_glyph(font, ch).map_or(0, |(glyph, _)| font.width(glyph));
+        if width + advance > MAX_WIDTH && !current.is_empty() {
             lines.push(std::mem::take(&mut current));
+            width = 0;
         }
+        current.push(ch);
+        width += advance;
     }
-    if !current.is_empty() {
+    if !current.is_empty() || lines.is_empty() {
         lines.push(current);
     }
     lines
 }
+
+/// Problem files listed per transfer before the PDF only counts the rest.
+const PDF_PROBLEMS_SHOWN: usize = 12;
 
 fn pdf_text_lines(entries: &[TransferLogEntry], request: &ReportRequest) -> Vec<String> {
     let title = if request.title.trim().is_empty() {
@@ -857,11 +985,12 @@ fn pdf_text_lines(entries: &[TransferLogEntry], request: &ReportRequest) -> Vec<
         request.title.trim().to_string()
     };
     let summary = summarize(entries);
-    let mut lines = vec![
-        title,
-        format!("Generated {}", Local::now().format("%Y-%m-%d %H:%M:%S")),
-        String::new(),
-    ];
+    let mut lines = wrap_pdf_line(&title);
+    lines.push(format!(
+        "Generated {}",
+        Local::now().format("%Y-%m-%d %H:%M:%S")
+    ));
+    lines.push(String::new());
     if !request.notes.trim().is_empty() {
         for note in request.notes.trim().lines() {
             lines.extend(wrap_pdf_line(note));
@@ -869,13 +998,16 @@ fn pdf_text_lines(entries: &[TransferLogEntry], request: &ReportRequest) -> Vec<
         lines.push(String::new());
     }
     lines.extend(wrap_pdf_line(&format!(
-        "Sources: {}  Destinations: {}  Clips: {}  Size: {}  Failed: {}",
+        "Sources: {}  Destinations: {}  Clips: {}  Size: {}",
         summary.sources,
         summary.destinations,
         summary.clips,
         format_bytes(summary.bytes),
-        summary.failed,
     )));
+    let problems = summary
+        .problems()
+        .map(|(label, count)| format!("{label}: {count}"));
+    lines.extend(wrap_pdf_line(&problems.join("  ")));
     lines.push(String::new());
     for entry in entries {
         lines.extend(wrap_pdf_line(&format!(
@@ -883,24 +1015,45 @@ fn pdf_text_lines(entries: &[TransferLogEntry], request: &ReportRequest) -> Vec<
             entry.source_name, entry.destination
         )));
         lines.push(format!(
-            "{} file(s), {}",
+            "{} file(s), {}, {}",
             entry.files_copied,
-            format_bytes(entry.bytes_copied)
+            format_bytes(entry.bytes_copied),
+            verification_label(entry)
         ));
-        let mut shown = 0usize;
-        for file in &entry.failed_files {
-            if shown >= 12 {
-                break;
-            }
-            lines.push(format!("FAILED {}", file.path));
-            shown += 1;
+        if entry.cancelled {
+            lines.push("STOPPED before it finished: this copy is incomplete".to_string());
         }
-        for path in &entry.missing_files {
-            if shown >= 12 {
-                break;
-            }
-            lines.push(format!("MISSING {path}"));
-            shown += 1;
+        let problems: Vec<String> = entry
+            .failed_files
+            .iter()
+            .map(|file| format!("FAILED {}", file.path))
+            .chain(
+                entry
+                    .missing_files
+                    .iter()
+                    .map(|path| format!("MISSING {path}")),
+            )
+            .chain(
+                entry
+                    .move_delete_failed
+                    .iter()
+                    .map(|file| format!("MOVE FAILED {}", file.path)),
+            )
+            .chain(
+                entry
+                    .broken_media_files
+                    .iter()
+                    .map(|path| format!("0-BYTE {path}")),
+            )
+            .collect();
+        for problem in problems.iter().take(PDF_PROBLEMS_SHOWN) {
+            lines.extend(wrap_pdf_line(problem));
+        }
+        if problems.len() > PDF_PROBLEMS_SHOWN {
+            lines.push(format!(
+                "... and {} more, listed in the HTML, CSV and JSON reports",
+                problems.len() - PDF_PROBLEMS_SHOWN
+            ));
         }
         lines.push(String::new());
     }
@@ -925,7 +1078,7 @@ pub fn generate_report_pdf(entries: &[TransferLogEntry], request: &ReportRequest
     let mut used: BTreeMap<u16, u32> = BTreeMap::new();
     let mut streams = Vec::with_capacity(pages.len());
     for page_lines in &pages {
-        let mut stream = String::from("BT\n/F1 11 Tf\n48 760 Td\n14 TL\n");
+        let mut stream = format!("BT\n/F1 {PDF_FONT_SIZE} Tf\n{PDF_MARGIN} 760 Td\n14 TL\n");
         for (index, line) in page_lines.iter().enumerate() {
             if index > 0 {
                 stream.push_str("T*\n");
@@ -983,7 +1136,7 @@ pub fn generate_report_pdf(entries: &[TransferLogEntry], request: &ReportRequest
     for (index, stream) in streams.iter().enumerate() {
         let content_id = first_page_id + index * 2 + 1;
         parts.push(PdfPart::Dict(format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {content_id} 0 R /Resources << /Font << /F1 3 0 R >> >> >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {PDF_PAGE_WIDTH} 792] /Contents {content_id} 0 R /Resources << /Font << /F1 3 0 R >> >> >>"
         )));
         parts.push(PdfPart::Stream {
             extra: String::new(),
@@ -1000,15 +1153,9 @@ fn pdf_glyph_show(
 ) -> String {
     let mut hex = String::from("<");
     for character in line.chars() {
-        let mut codepoint = character as u32;
-        let mut glyph = font.glyph_id(codepoint);
-        if glyph == 0 {
-            codepoint = '?' as u32;
-            glyph = font.glyph_id(codepoint);
-        }
-        if glyph == 0 {
+        let Some((glyph, codepoint)) = pdf_glyph(font, character) else {
             continue;
-        }
+        };
         used.entry(glyph).or_insert(codepoint);
         hex.push_str(&format!("{glyph:04X}"));
     }
@@ -1305,6 +1452,115 @@ mod tests {
         });
         let csv = generate_report_csv(&[entry]);
         assert!(csv.contains("\"disk full, say \"\"retry\"\"\""));
+    }
+
+    fn all_text_reports(entry: &TransferLogEntry) -> [String; 4] {
+        let entries = std::slice::from_ref(entry);
+        let request = default_request();
+        [
+            generate_report_html(entries, &request, None),
+            generate_report_csv(entries),
+            generate_report_json(entries, &request),
+            pdf_text_lines(entries, &request).join("\n"),
+        ]
+    }
+
+    #[test]
+    fn a_stopped_transfer_never_reads_as_a_complete_one() {
+        let mut entry = sample_entry("job-1", "G:\\", "D:\\Offload");
+        entry.cancelled = true;
+        let [html, csv, json, pdf] = all_text_reports(&entry);
+        assert!(html.contains("Stopped, incomplete"));
+        assert!(!html.contains("<span class=\"muted\">None</span>"));
+        assert!(csv.contains(",,Cancelled,"));
+        assert!(json.contains("\"Cancelled\""));
+        assert!(pdf.contains("STOPPED"));
+        assert!(pdf.contains("Stopped transfers: 1"));
+    }
+
+    #[test]
+    fn a_size_only_transfer_still_reports_what_it_copied() {
+        let mut entry = sample_entry("job-1", "G:\\", "D:\\Offload");
+        entry.verification_mode = VerificationMode::Transfer;
+        entry.verified_files.clear();
+        entry.files_copied = 501;
+        entry.skipped_files.push(SkippedFile {
+            path: "C0003.MP4".to_string(),
+        });
+        let [_, csv, json, pdf] = all_text_reports(&entry);
+        assert!(csv.contains("\"501 file(s) copied, 1.91 MB, Size check only\""));
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["transfers"][0]["files_copied"], 501);
+        assert_eq!(value["transfers"][0]["verification"], "Size check only");
+        assert!(pdf.contains("501 file(s), 1.91 MB, Size check only"));
+    }
+
+    #[test]
+    fn every_kind_of_problem_is_counted_and_listed() {
+        let mut entry = sample_entry("job-1", "G:\\", "D:\\Offload");
+        entry.missing_files.push("MISSING.MP4".to_string());
+        entry.broken_media_files.push("EMPTY.MP4".to_string());
+        entry.move_delete_failed.push(FailedFile {
+            path: "LOCKED.MP4".to_string(),
+            message: "access denied".to_string(),
+        });
+        for report in all_text_reports(&entry) {
+            for name in ["MISSING.MP4", "EMPTY.MP4", "LOCKED.MP4"] {
+                assert!(report.contains(name), "{name} is absent from {report}");
+            }
+        }
+        let summary = summarize(&[entry.clone(), entry]);
+        assert_eq!(
+            summary.problems().map(|(_, count)| count),
+            [0, 2, 2, 1, 0],
+            "0-byte clips belong to the card, not to each destination"
+        );
+    }
+
+    #[test]
+    fn the_pdf_says_how_many_problems_it_left_out() {
+        let mut entry = sample_entry("job-1", "G:\\", "D:\\Offload");
+        entry.missing_files = (0..15).map(|n| format!("C{n:04}.MP4")).collect();
+        let text = pdf_text_lines(&[entry], &default_request()).join("\n");
+        assert!(text.contains("C0011.MP4") && !text.contains("C0012.MP4"));
+        assert!(text.contains("... and 3 more"));
+    }
+
+    #[test]
+    fn pdf_lines_stay_inside_the_page() {
+        let mut request = default_request();
+        request.title = "WWWWWWWWWW".repeat(12);
+        let mut entry = sample_entry("job-1", "G:\\", "D:\\Offload");
+        entry
+            .missing_files
+            .push("DAY_01/CAMERA_A/".repeat(12) + "C0001.MP4");
+
+        let font = noto_sans();
+        let lines = pdf_text_lines(&[entry], &request);
+        for line in &lines {
+            let width: i32 = line
+                .chars()
+                .map(|c| font.width(font.glyph_id(c as u32)))
+                .sum();
+            assert!(width * 11 / 1000 <= 612 - 2 * 48, "too wide: {line}");
+        }
+        assert!(lines.concat().contains(&request.title));
+        assert!(lines.concat().contains("C0001.MP4"));
+    }
+
+    #[test]
+    fn parallel_destinations_do_not_multiply_the_card_or_the_time() {
+        let first = sample_entry("job-1", "G:\\", "D:\\Offload");
+        let second = sample_entry("job-1", "G:\\", "E:\\Offload");
+        let mut later_card = sample_entry("job-1", "G:\\", "D:\\Offload");
+        later_card.started_at = "2026-07-04T21:00:00Z".to_string();
+        later_card.finished_at = "2026-07-04T21:01:00Z".to_string();
+
+        let json = generate_report_json(&[later_card, first, second], &default_request());
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["summary"]["elapsed_seconds"], 360.0);
+        assert_eq!(value["sources"][0]["total_files"], 4);
+        assert_eq!(value["sources"][0]["total_bytes"], 4_000_000);
     }
 
     #[test]

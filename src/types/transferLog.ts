@@ -24,6 +24,7 @@ export interface TransferLogEntry {
   renamedFiles: RenamedFile[];
   deletedSourceFiles: string[];
   moveDeleteFailed: FailedFile[];
+  brokenMediaFiles: string[];
   missingFiles: string[];
   mhlPath: string | null;
   cancelled: boolean;

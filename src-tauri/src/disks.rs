@@ -21,7 +21,7 @@ pub struct DiskInfo {
 
 pub fn enumerate_disks() -> Vec<DiskInfo> {
     let disks = Disks::new_with_refreshed_list();
-    disks
+    let local = disks
         .list()
         .iter()
         .map(|d| {
@@ -44,7 +44,316 @@ pub fn enumerate_disks() -> Vec<DiskInfo> {
                 file_system: d.file_system().to_string_lossy().to_string(),
             }
         })
-        .collect()
+        .collect::<Vec<_>>();
+    // sysinfo lists local volumes only on Windows.
+    #[cfg(target_os = "windows")]
+    let local = [local, network::mapped_drives()].concat();
+    local
+}
+
+/// True when `mount_point` is a mapped network drive. Never contacts the
+/// server, so it is safe to call for an offline share.
+pub fn is_network_drive(mount_point: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    return windows_volume_root(mount_point)
+        .and_then(|root| network::share_of(root.chars().next()?))
+        .is_some();
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = mount_point;
+        false
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod network {
+    use super::DiskInfo;
+    use std::iter::once;
+    use std::ptr;
+    use std::sync::{Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLogicalDrives() -> u32;
+        fn QueryDosDeviceW(device: *const u16, target: *mut u16, max: u32) -> u32;
+        fn GetDiskFreeSpaceExW(
+            directory: *const u16,
+            available_to_caller: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
+        fn GetVolumeInformationW(
+            root: *const u16,
+            name: *mut u16,
+            name_size: u32,
+            serial: *mut u32,
+            max_component: *mut u32,
+            flags: *mut u32,
+            file_system: *mut u16,
+            file_system_size: u32,
+        ) -> i32;
+    }
+
+    /// How long a newly mapped share may hold up the disk list. One that has
+    /// not answered by then is listed without its capacity.
+    const FIRST_ANSWER_WAIT: Duration = Duration::from_millis(500);
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(once(0)).collect()
+    }
+
+    /// The share in a mapped letter's device name, e.g.
+    /// `\Device\LanmanRedirector\;Z:000000000003e7a1\nas\media` -> `\\nas\media`.
+    /// `None` for a local volume.
+    fn share_from_device(letter: char, device: &str) -> Option<String> {
+        let (_, session_and_share) = device.split_once(&format!("\\;{letter}:"))?;
+        let (_, share) = session_and_share.split_once('\\')?;
+        Some(format!("\\\\{share}"))
+    }
+
+    /// Reads the local device table only, so it returns at once even when the
+    /// server is gone (`GetDriveTypeW` gives no such promise).
+    pub fn share_of(letter: char) -> Option<String> {
+        let mut target = [0u16; 1024];
+        let device = wide(&format!("{letter}:"));
+        // SAFETY: `device` is NUL-terminated and `target` is writable for the
+        // length passed.
+        let length =
+            unsafe { QueryDosDeviceW(device.as_ptr(), target.as_mut_ptr(), target.len() as u32) };
+        if length == 0 {
+            return None;
+        }
+        let end = target.iter().position(|c| *c == 0)?;
+        share_from_device(letter, &String::from_utf16_lossy(&target[..end]))
+    }
+
+    #[derive(Clone, Default)]
+    struct Details {
+        total_bytes: u64,
+        available_bytes: u64,
+        file_system: String,
+    }
+
+    /// Asks the server, which can block for a minute when it is offline.
+    fn read_details(letter: char) -> Option<Details> {
+        let root = wide(&format!("{letter}:\\"));
+        let mut details = Details::default();
+        let mut file_system = [0u16; 32];
+        // SAFETY: `root` is NUL-terminated, every out-pointer is valid for the
+        // call, and unused ones may be NULL.
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                root.as_ptr(),
+                &mut details.available_bytes,
+                &mut details.total_bytes,
+                ptr::null_mut(),
+            ) != 0
+                && GetVolumeInformationW(
+                    root.as_ptr(),
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    file_system.as_mut_ptr(),
+                    file_system.len() as u32,
+                ) != 0
+        };
+        let end = file_system.iter().position(|c| *c == 0)?;
+        details.file_system = String::from_utf16_lossy(&file_system[..end]);
+        ok.then_some(details)
+    }
+
+    struct Share {
+        letter: char,
+        path: String,
+        details: Details,
+        mapped_at: Instant,
+        answered: bool,
+        reading: bool,
+    }
+
+    /// The last answer of every mapped share. Each poll lists the shares with
+    /// what is known and asks again in the background, one thread per share at
+    /// most, so an offline server neither blocks the list nor makes its drive
+    /// come and go.
+    struct Shares {
+        known: Mutex<Vec<Share>>,
+        answer: Condvar,
+    }
+
+    static SHARES: Shares = Shares::new();
+
+    impl Shares {
+        const fn new() -> Self {
+            Self {
+                known: Mutex::new(Vec::new()),
+                answer: Condvar::new(),
+            }
+        }
+
+        fn list(
+            &'static self,
+            mapped: Vec<(char, String)>,
+            read: fn(char) -> Option<Details>,
+        ) -> Vec<DiskInfo> {
+            let is_mapped = |share: &Share| {
+                mapped
+                    .iter()
+                    .any(|(letter, path)| *letter == share.letter && *path == share.path)
+            };
+            let mut known = self.known.lock().unwrap();
+            known.retain(is_mapped);
+            for (letter, path) in &mapped {
+                if !known.iter().any(|share| share.letter == *letter) {
+                    known.push(Share {
+                        letter: *letter,
+                        path: path.clone(),
+                        details: Details::default(),
+                        mapped_at: Instant::now(),
+                        answered: false,
+                        reading: false,
+                    });
+                }
+            }
+            known.sort_by_key(|share| share.letter);
+
+            for share in known.iter_mut().filter(|share| !share.reading) {
+                share.reading = true;
+                let (letter, path) = (share.letter, share.path.clone());
+                std::thread::spawn(move || {
+                    let details = read(letter);
+                    let mut known = self.known.lock().unwrap();
+                    if let Some(share) = known
+                        .iter_mut()
+                        .find(|share| share.letter == letter && share.path == path)
+                    {
+                        share.reading = false;
+                        share.answered = true;
+                        if let Some(details) = details {
+                            share.details = details;
+                        }
+                    }
+                    self.answer.notify_all();
+                });
+            }
+
+            while let Some(left) = known
+                .iter()
+                .filter(|share| !share.answered)
+                .map(|share| FIRST_ANSWER_WAIT.saturating_sub(share.mapped_at.elapsed()))
+                .max()
+                .filter(|left| !left.is_zero())
+            {
+                known = self.answer.wait_timeout(known, left).unwrap().0;
+            }
+
+            known
+                .iter()
+                .filter(|share| is_mapped(share))
+                .map(|share| {
+                    let mount_point = format!("{}:\\", share.letter);
+                    DiskInfo {
+                        id: mount_point.clone(),
+                        name: share.path.clone(),
+                        mount_point,
+                        total_bytes: share.details.total_bytes,
+                        available_bytes: share.details.available_bytes,
+                        // Also keeps Eject, Auto Source and Auto Eject off it.
+                        is_removable: false,
+                        file_system: share.details.file_system.clone(),
+                    }
+                })
+                .collect()
+        }
+    }
+
+    pub fn mapped_drives() -> Vec<DiskInfo> {
+        // SAFETY: takes no arguments and only reads the drive table.
+        let letters = unsafe { GetLogicalDrives() };
+        let mapped = ('A'..='Z')
+            .enumerate()
+            .filter(|(index, _)| letters & (1 << index) != 0)
+            .filter_map(|(_, letter)| Some((letter, share_of(letter)?)))
+            .collect();
+        SHARES.list(mapped, read_details)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn nas(letter: char) -> Vec<(char, String)> {
+            vec![(letter, r"\\nas\media".to_string())]
+        }
+
+        #[test]
+        fn a_mapped_letter_is_told_apart_from_a_local_volume() {
+            for device in [
+                r"\Device\LanmanRedirector\;Z:000000000003e7a1\nas\media",
+                r"\Device\Mup\;LanmanRedirector\;Z:000000000003e7a1\nas\media",
+            ] {
+                assert_eq!(share_from_device('Z', device).as_deref(), Some(r"\\nas\media"));
+            }
+            assert_eq!(share_from_device('C', r"\Device\HarddiskVolume3"), None);
+            assert!(!super::super::is_network_drive("C:\\"));
+        }
+
+        #[test]
+        fn a_share_that_answers_is_listed_with_its_capacity_and_is_not_removable() {
+            static SHARES: Shares = Shares::new();
+            let disks = SHARES.list(nas('Z'), |_| {
+                Some(Details {
+                    total_bytes: 100,
+                    available_bytes: 40,
+                    file_system: "NTFS".to_string(),
+                })
+            });
+
+            assert_eq!(disks.len(), 1);
+            assert_eq!(disks[0].mount_point, "Z:\\");
+            assert_eq!(disks[0].name, r"\\nas\media");
+            assert_eq!((disks[0].total_bytes, disks[0].available_bytes), (100, 40));
+            assert!(!disks[0].is_removable);
+        }
+
+        #[test]
+        fn an_offline_share_stays_listed_without_holding_up_later_polls() {
+            static SHARES: Shares = Shares::new();
+            fn offline(_: char) -> Option<Details> {
+                std::thread::sleep(Duration::from_secs(20));
+                None
+            }
+
+            let started = Instant::now();
+            let first = SHARES.list(nas('Z'), offline);
+            assert!(started.elapsed() < Duration::from_secs(5));
+
+            let started = Instant::now();
+            for _ in 0..50 {
+                assert_eq!(SHARES.list(nas('Z'), offline), first);
+            }
+            assert!(started.elapsed() < Duration::from_secs(5));
+            assert_eq!(first.len(), 1);
+        }
+
+        #[test]
+        fn a_share_that_goes_offline_keeps_its_last_known_capacity() {
+            static SHARES: Shares = Shares::new();
+            let online = SHARES.list(nas('Z'), |_| {
+                Some(Details {
+                    total_bytes: 100,
+                    ..Details::default()
+                })
+            });
+            for _ in 0..3 {
+                assert_eq!(SHARES.list(nas('Z'), |_| None), online);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(SHARES.list(Vec::new(), |_| None).is_empty());
+        }
+    }
 }
 
 /// Polls the OS disk list on a background thread and emits `disks-changed`

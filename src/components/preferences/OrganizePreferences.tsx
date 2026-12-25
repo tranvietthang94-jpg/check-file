@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { useOrganizeStore } from "../../state/organizeStore";
-import { useDisksStore } from "../../state/disksStore";
 import { usePresetsStore } from "../../state/presetsStore";
 import { useSettingsStore } from "../../state/settingsStore";
+import { confirmAction } from "../../lib/tauri";
 import { effectiveJobDate, previewDestinationPath, renderTemplate } from "../../lib/tokenEngine";
 import { TemplateBuilder, type TemplateToken } from "../organize/TemplateBuilder";
 import { SectionHeading } from "../ui/SectionHeading";
@@ -140,7 +140,9 @@ function PresetsSection({ onLoaded }: { onLoaded: () => void }) {
   async function handleDelete(name: string) {
     setBusy(true);
     try {
-      await remove(name);
+      if (await confirmAction(`Xóa mẫu cấu hình “${name}”? Không thể hoàn tác.`)) await remove(name);
+    } catch (err) {
+      console.error(err);
     } finally {
       setBusy(false);
     }
@@ -248,6 +250,7 @@ export function OrganizePreferences() {
     bundleIgnore ? (bundleIgnore.maxSizeBytes / (1024 * 1024)).toString() : "50",
   );
   const [newElementName, setNewElementName] = useState("");
+  const [elementError, setElementError] = useState<string | null>(null);
 
   // These fields keep their own text while being typed, so a loaded preset
   // has to be copied into them -- otherwise the form shows the old values.
@@ -263,7 +266,13 @@ export function OrganizePreferences() {
   }
 
   function commitNewElement() {
-    if (newElementName.trim() === "") return;
+    const name = newElementName.trim();
+    if (name === "") return;
+    if (BUILTIN_TOKENS.some((token) => token.name === name)) {
+      setElementError(`{${name}} là token có sẵn nên giá trị nhập tay sẽ bị bỏ qua. Hãy chọn tên khác.`);
+      return;
+    }
+    setElementError(null);
     addElement(newElementName);
     setNewElementName("");
   }
@@ -276,7 +285,8 @@ export function OrganizePreferences() {
     const mb = Number.parseFloat(maxMb);
     setBundleIgnore({
       name: name.trim(),
-      maxSizeBytes: Math.max(0, Number.isFinite(mb) ? mb : 0) * 1024 * 1024,
+      // Whole bytes: the backend field is an integer and rejects a fraction.
+      maxSizeBytes: Math.round(Math.max(0, Number.isFinite(mb) ? mb : 0) * 1024 * 1024),
     });
   }
 
@@ -558,6 +568,11 @@ export function OrganizePreferences() {
               Thêm
             </Button>
           </div>
+          {elementError && (
+            <p role="alert" className="text-xs text-red-400">
+              {elementError}
+            </p>
+          )}
           <p className="text-[11px] leading-relaxed text-neutral-500">
             Gõ token (vd {"{Location}"}) vào Mẫu đổi tên hoặc Mẫu thư mục ở trên để dùng nó. Giá trị
             theo từng lượt truyền được nhập ở bảng Thành phần trên màn Ổ đĩa, không phải ở đây.
@@ -569,7 +584,6 @@ export function OrganizePreferences() {
             checked={autoLabel.enabled}
             onChange={(e) => {
               setAutoLabelEnabled(e.currentTarget.checked);
-              useDisksStore.getState().recomputeAutoLabels();
             }}
             label={
               <span className="text-[11px] uppercase tracking-wide text-neutral-500">
@@ -584,7 +598,6 @@ export function OrganizePreferences() {
                 value={autoLabel.template}
                 onChange={(e) => {
                   setAutoLabelTemplate(e.currentTarget.value);
-                  useDisksStore.getState().recomputeAutoLabels();
                 }}
                 placeholder="{Source Name}_{Counter}"
                 autoComplete="off"
@@ -607,7 +620,6 @@ export function OrganizePreferences() {
                     value={autoLabel.startCounter}
                     onChange={(e) => {
                       setAutoLabelStartCounter(Number.parseInt(e.currentTarget.value, 10));
-                      useDisksStore.getState().recomputeAutoLabels();
                     }}
                     className="w-16 rounded border border-neutral-700 bg-neutral-950 px-2 py-1"
                   />
@@ -623,7 +635,6 @@ export function OrganizePreferences() {
                     value={autoLabel.counterPadding}
                     onChange={(e) => {
                       setAutoLabelCounterPadding(Number.parseInt(e.currentTarget.value, 10));
-                      useDisksStore.getState().recomputeAutoLabels();
                     }}
                     className="w-14 rounded border border-neutral-700 bg-neutral-950 px-2 py-1"
                   />

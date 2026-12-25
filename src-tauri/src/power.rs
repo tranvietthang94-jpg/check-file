@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Mutex;
 
 #[cfg(target_os = "windows")]
 mod imp {
@@ -52,16 +53,23 @@ mod imp {
     use std::sync::Mutex;
 
     // `caffeinate -i` keeps the system from idle-sleeping for as long as
-    // this child process lives. Chosen over an IOKit power-assertion FFI
-    // binding, which this project has no way to verify without real Mac
-    // hardware (see the project plan's documented macOS risk) -- a
-    // subprocess of a stable, documented CLI tool is much lower-risk.
+    // this child process lives. `-w <our pid>` makes it exit with the app, so
+    // quitting mid-transfer does not leave the Mac awake forever.
+    // Chosen over an IOKit power-assertion FFI binding, which this project has
+    // no way to verify without real Mac hardware (see the project plan's
+    // documented macOS risk) -- a subprocess of a stable, documented CLI tool
+    // is much lower-risk.
     static CAFFEINATE: Mutex<Option<Child>> = Mutex::new(None);
 
     pub fn prevent_sleep() {
         let mut guard = CAFFEINATE.lock().unwrap();
         if guard.is_none() {
-            if let Ok(child) = Command::new("caffeinate").arg("-i").spawn() {
+            if let Ok(child) = Command::new("caffeinate")
+                .arg("-i")
+                .arg("-w")
+                .arg(std::process::id().to_string())
+                .spawn()
+            {
                 *guard = Some(child);
             }
         }
@@ -110,6 +118,10 @@ fn should_allow_on_disable(active_jobs: u32) -> bool {
 pub struct SleepGuard {
     active_jobs: AtomicU32,
     enabled: AtomicBool,
+    /// Held across a count/setting change and the OS call it causes, so a job
+    /// starting while another finishes cannot have its `prevent` overtaken by
+    /// the older `allow`.
+    transition: Mutex<()>,
 }
 
 impl Default for SleepGuard {
@@ -117,15 +129,21 @@ impl Default for SleepGuard {
         Self {
             active_jobs: AtomicU32::new(0),
             enabled: AtomicBool::new(true),
+            transition: Mutex::new(()),
         }
     }
 }
 
 impl SleepGuard {
     pub fn job_started(&self) {
+        self.start_with(imp::prevent_sleep);
+    }
+
+    fn start_with(&self, prevent_sleep: impl FnOnce()) {
+        let _transition = self.transition.lock().unwrap();
         let previous = self.active_jobs.fetch_add(1, Ordering::SeqCst);
         if should_prevent_on_start(previous, self.enabled.load(Ordering::SeqCst)) {
-            imp::prevent_sleep();
+            prevent_sleep();
         }
     }
 
@@ -133,13 +151,19 @@ impl SleepGuard {
     /// registered (see `JobRegistry::remove`'s `is_some()` guard) -- calling
     /// it without a matching `job_started` would underflow the counter.
     pub fn job_finished(&self) {
+        self.finish_with(imp::allow_sleep);
+    }
+
+    fn finish_with(&self, allow_sleep: impl FnOnce()) {
+        let _transition = self.transition.lock().unwrap();
         let previous = self.active_jobs.fetch_sub(1, Ordering::SeqCst);
         if should_allow_on_finish(previous) {
-            imp::allow_sleep();
+            allow_sleep();
         }
     }
 
     pub fn set_enabled(&self, enabled: bool) {
+        let _transition = self.transition.lock().unwrap();
         let was_enabled = self.enabled.swap(enabled, Ordering::SeqCst);
         if was_enabled == enabled {
             return;
@@ -198,6 +222,28 @@ mod tests {
             !should_allow_on_disable(0),
             "nothing was preventing sleep, nothing to release"
         );
+    }
+
+    #[test]
+    fn a_job_starting_while_the_last_one_finishes_still_keeps_the_system_awake() {
+        let guard = SleepGuard::default();
+        let calls = Mutex::new(Vec::new());
+        guard.job_started();
+        let (allowing, wait_for_allowing) = std::sync::mpsc::channel();
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                guard.finish_with(|| {
+                    allowing.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    calls.lock().unwrap().push("allow");
+                });
+            });
+            wait_for_allowing.recv().unwrap();
+            guard.start_with(|| calls.lock().unwrap().push("prevent"));
+        });
+
+        assert_eq!(*calls.lock().unwrap(), ["allow", "prevent"]);
     }
 
     #[test]

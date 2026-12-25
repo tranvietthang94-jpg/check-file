@@ -1,3 +1,5 @@
+import type { OrganizeSettings } from "./organize";
+
 export type JobStatus = "queued" | "copying" | "complete" | "cancelled";
 
 export type VerificationMode = "transfer" | "source" | "sourceAndDestination";
@@ -40,6 +42,10 @@ export interface TransferJob {
   destinationPath: string;
   verificationMode: VerificationMode;
   checksumAlgorithm: ChecksumAlgorithm;
+  /** The source name and Organize settings this job was started with, sent
+   * back unchanged on Resume. Absent when the backend did not report them. */
+  sourceName?: string;
+  organize?: OrganizeSettings;
   status: JobStatus;
   currentFile: string;
   bytesCopied: number;
@@ -61,8 +67,10 @@ export interface TransferJob {
   pendingBrokenMedia: string[] | null;
   /** The source's volume identifier recorded when this job started (see Source Index). */
   sourceVolumeSignature: string | null;
-  /** Non-null when a Resume attempt was blocked because the source disk no longer matches. */
-  resumeBlockedReason: string | null;
+  /** Non-null when Resume, Cancel or a Broken Media answer was refused or failed. */
+  actionError: string | null;
+  /** True once Resume started a replacement job, so it can't be started twice. */
+  resumed?: boolean;
 }
 
 export interface ScanEventPayload {

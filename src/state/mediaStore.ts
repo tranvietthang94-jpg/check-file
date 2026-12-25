@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { cancelMediaScan } from "../lib/tauri";
 import type { MediaEntry } from "../types/media";
 
 export interface MediaScanState {
@@ -25,11 +26,22 @@ function emptyScan(scanId: string, folder = ""): MediaScanState {
   return { scanId, folder, entries: [], status: "scanning", total: 0 };
 }
 
-export const useMediaStore = create<MediaState>((set) => ({
+/** Scans the user has left. The backend may still send a few of their entries. */
+const closedScans = new Set<string>();
+
+function closeScan(scan: MediaScanState | undefined) {
+  if (!scan || closedScans.has(scan.scanId)) return;
+  closedScans.add(scan.scanId);
+  if (scan.status === "scanning") cancelMediaScan(scan.scanId).catch(console.error);
+}
+
+export const useMediaStore = create<MediaState>((set, get) => ({
   scans: {},
   activeScanId: null,
 
-  startScan: (scanId, folder) =>
+  startScan: (scanId, folder) => {
+    const { activeScanId, scans } = get();
+    if (activeScanId && activeScanId !== scanId) closeScan(scans[activeScanId]);
     set((state) => {
       const existing = state.scans[scanId] ?? emptyScan(scanId);
       // Only the open scan is ever shown, and each entry carries a thumbnail,
@@ -38,10 +50,12 @@ export const useMediaStore = create<MediaState>((set) => ({
         scans: { [scanId]: { ...existing, folder } },
         activeScanId: scanId,
       };
-    }),
+    });
+  },
 
   addEntry: (scanId, entry) =>
     set((state) => {
+      if (closedScans.has(scanId)) return state;
       const scan = state.scans[scanId] ?? emptyScan(scanId);
       return {
         scans: {
@@ -53,6 +67,7 @@ export const useMediaStore = create<MediaState>((set) => ({
 
   completeScan: (scanId, total) =>
     set((state) => {
+      if (closedScans.has(scanId)) return state;
       const scan = state.scans[scanId] ?? emptyScan(scanId);
       return {
         scans: {
@@ -62,9 +77,12 @@ export const useMediaStore = create<MediaState>((set) => ({
       };
     }),
 
-  setActiveScan: (scanId) =>
+  setActiveScan: (scanId) => {
+    const { activeScanId, scans } = get();
+    if (activeScanId && activeScanId !== scanId) closeScan(scans[activeScanId]);
     set((state) => ({
       activeScanId: scanId,
       scans: scanId && state.scans[scanId] ? { [scanId]: state.scans[scanId] } : {},
-    })),
+    }));
+  },
 }));

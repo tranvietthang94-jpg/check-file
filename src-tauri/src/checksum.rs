@@ -106,6 +106,7 @@ const HASH_BUFFER_SIZE: usize = 1024 * 1024;
 
 /// Hashes a file from disk in one independent read pass. Used to verify a
 /// destination file after copying (Source & Destination verification mode).
+#[cfg(test)]
 pub fn hash_file(path: &Path, algorithm: ChecksumAlgorithm) -> std::io::Result<String> {
     let (primary, _) = hash_file_dual(path, algorithm, None)?;
     Ok(primary)
@@ -120,11 +121,25 @@ pub fn hash_file_dual(
     algorithm: ChecksumAlgorithm,
     legacy_algorithm: Option<ChecksumAlgorithm>,
 ) -> std::io::Result<(String, Option<String>)> {
+    hash_file_dual_cancellable(path, algorithm, legacy_algorithm, &|| false)
+}
+
+/// Like [`hash_file_dual`], but stops with [`cancelled_error`] as soon as
+/// `cancelled` returns true.
+pub(crate) fn hash_file_dual_cancellable(
+    path: &Path,
+    algorithm: ChecksumAlgorithm,
+    legacy_algorithm: Option<ChecksumAlgorithm>,
+    cancelled: &dyn Fn() -> bool,
+) -> std::io::Result<(String, Option<String>)> {
     let mut file = fs::File::open(path)?;
     let mut hasher = StreamingHasher::new(algorithm);
     let mut legacy_hasher = legacy_algorithm.map(StreamingHasher::new);
     let mut buffer = vec![0u8; HASH_BUFFER_SIZE];
     loop {
+        if cancelled() {
+            return Err(cancelled_error());
+        }
         let n = file.read(&mut buffer)?;
         if n == 0 {
             break;
@@ -140,14 +155,122 @@ pub fn hash_file_dual(
     ))
 }
 
-/// Re-reads `path` and compares its checksum against `expected_hash`.
-pub fn verify_file_hash(
+/// The error a hashing pass returns when the job was stopped. Callers check
+/// their own cancel flag; this only ends the pass.
+pub(crate) fn cancelled_error() -> std::io::Error {
+    std::io::Error::other("stopped before the checksum was finished")
+}
+
+/// Re-reads a file this app has just written and compares its checksum
+/// against `expected_hash`. The read bypasses the OS file cache: a cached
+/// page still holds the bytes that were *sent* to the drive, so hashing it
+/// would pass even if the drive stored something else.
+pub fn verify_written_file(
     path: &Path,
     expected_hash: &str,
     algorithm: ChecksumAlgorithm,
+    cancelled: &dyn Fn() -> bool,
 ) -> std::io::Result<bool> {
-    let actual = hash_file(path, algorithm)?;
+    let actual = match hash_uncached(path, algorithm, cancelled)? {
+        Some(hash) => hash,
+        None => hash_file_dual_cancellable(path, algorithm, None, cancelled)?.0,
+    };
     Ok(actual.eq_ignore_ascii_case(expected_hash))
+}
+
+/// Uncached reads need the buffer, offset and length to be multiples of the
+/// drive's sector size; 4096 covers both 512-byte and 4K sectors.
+const UNCACHED_ALIGNMENT: usize = 4096;
+
+/// `None` when this drive does not support uncached reads, as some network
+/// and virtual ones do not. Any other read error is returned: retrying it
+/// through the cache would turn a bad sector into a "verified" file.
+fn hash_uncached(
+    path: &Path,
+    algorithm: ChecksumAlgorithm,
+    cancelled: &dyn Fn() -> bool,
+) -> std::io::Result<Option<String>> {
+    let Ok(mut file) = open_uncached(path) else {
+        return Ok(None);
+    };
+    let length = file.metadata()?.len();
+    hash_aligned(&mut file, length, algorithm, cancelled)
+}
+
+fn hash_aligned(
+    reader: &mut dyn Read,
+    length: u64,
+    algorithm: ChecksumAlgorithm,
+    cancelled: &dyn Fn() -> bool,
+) -> std::io::Result<Option<String>> {
+    let mut hasher = StreamingHasher::new(algorithm);
+    let mut storage = vec![0u8; HASH_BUFFER_SIZE + UNCACHED_ALIGNMENT];
+    let offset = storage.as_ptr().align_offset(UNCACHED_ALIGNMENT);
+    let buffer = &mut storage[offset..offset + HASH_BUFFER_SIZE];
+    let mut done = 0u64;
+    // Stops at the known length: only the final read may be short, and
+    // reading again from an unaligned end-of-file offset is an error.
+    while done < length {
+        if cancelled() {
+            return Err(cancelled_error());
+        }
+        let n = match reader.read(buffer) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => n,
+            Err(err) if is_unsupported(&err) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        hasher.update(&buffer[..n]);
+        done += n as u64;
+    }
+    Ok(Some(hasher.finalize_hex()))
+}
+
+/// The codes for "this kind of read is not possible here", none of which a
+/// damaged or unplugged drive gives.
+fn is_unsupported(err: &std::io::Error) -> bool {
+    // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER
+    #[cfg(windows)]
+    const CODES: [i32; 3] = [1, 50, 87];
+    // EINVAL, ENOTSUP
+    #[cfg(not(windows))]
+    const CODES: [i32; 2] = [22, 45];
+    err.raw_os_error().is_some_and(|code| CODES.contains(&code))
+}
+
+#[cfg(windows)]
+fn open_uncached(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_NO_BUFFERING)
+        .open(path)
+}
+
+#[cfg(not(windows))]
+fn open_uncached(path: &Path) -> std::io::Result<fs::File> {
+    let file = fs::File::open(path)?;
+    bypass_cache(&file);
+    Ok(file)
+}
+
+/// Keeps this handle's data out of the macOS file cache. Also set on the
+/// handle that writes a copy: pages it left in the cache would otherwise be
+/// what the verification read gets back. A no-op elsewhere.
+pub(crate) fn bypass_cache(_file: &fs::File) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        extern "C" {
+            fn fcntl(fd: i32, command: i32, ...) -> i32;
+        }
+        const F_NOCACHE: i32 = 48;
+        // SAFETY: the descriptor is open for as long as `_file` is borrowed.
+        // Failure only means the file stays cached.
+        unsafe { fcntl(_file.as_raw_fd(), F_NOCACHE, 1i32) };
+    }
 }
 
 #[cfg(test)]
@@ -295,15 +418,78 @@ mod tests {
     }
 
     #[test]
-    fn verify_file_hash_detects_corruption() {
+    fn uncached_hash_matches_the_buffered_one_at_every_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mov");
+        for size in [
+            0,
+            1,
+            4096,
+            4097,
+            HASH_BUFFER_SIZE,
+            HASH_BUFFER_SIZE + 1,
+            3 * HASH_BUFFER_SIZE + 777,
+        ] {
+            let bytes: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(
+                hash_uncached(&path, ChecksumAlgorithm::Xxh64, &|| false).unwrap(),
+                Some(hash_file(&path, ChecksumAlgorithm::Xxh64).unwrap()),
+                "size {size}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_drive_that_cannot_read_the_copy_back_is_an_error_not_a_reason_to_use_the_cache() {
+        /// One good chunk, then the given OS error.
+        struct FailingDrive(bool, i32);
+        impl Read for FailingDrive {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::replace(&mut self.0, false) {
+                    return Ok(buffer.len());
+                }
+                Err(std::io::Error::from_raw_os_error(self.1))
+            }
+        }
+        let read = |code| {
+            hash_aligned(
+                &mut FailingDrive(true, code),
+                3 * HASH_BUFFER_SIZE as u64,
+                ChecksumAlgorithm::Xxh64,
+                &|| false,
+            )
+        };
+        #[cfg(windows)]
+        let (bad_sector, not_supported) = (23, 87);
+        #[cfg(not(windows))]
+        let (bad_sector, not_supported) = (5, 22);
+        assert!(read(bad_sector).is_err());
+        assert_eq!(read(not_supported).unwrap(), None);
+    }
+
+    #[test]
+    fn a_stopped_verification_does_not_report_a_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mov");
+        fs::write(&path, b"footage").unwrap();
+        assert!(verify_written_file(&path, "x", ChecksumAlgorithm::Xxh64, &|| true).is_err());
+    }
+
+    #[test]
+    fn verify_written_file_detects_corruption() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f.bin");
         fs::write(&path, b"original content").unwrap();
 
         let good_hash = hash_file(&path, ChecksumAlgorithm::Xxh64).unwrap();
-        assert!(verify_file_hash(&path, &good_hash, ChecksumAlgorithm::Xxh64).unwrap());
+        assert!(
+            verify_written_file(&path, &good_hash, ChecksumAlgorithm::Xxh64, &|| false).unwrap()
+        );
 
         fs::write(&path, b"tampered content").unwrap();
-        assert!(!verify_file_hash(&path, &good_hash, ChecksumAlgorithm::Xxh64).unwrap());
+        assert!(
+            !verify_written_file(&path, &good_hash, ChecksumAlgorithm::Xxh64, &|| false).unwrap()
+        );
     }
 }

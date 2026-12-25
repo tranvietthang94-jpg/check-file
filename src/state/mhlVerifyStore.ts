@@ -25,6 +25,10 @@ interface MhlVerifyState {
   repairEntry: (mhlPath: string, relativePath: string, sourceRoot: string) => Promise<void>;
 }
 
+/** Only the latest verify may write its result: an earlier, slower one would
+ * otherwise show its reports under the newer path. */
+let latestVerify = 0;
+
 export const useMhlVerifyStore = create<MhlVerifyState>((set, get) => ({
   path: "",
   mode: "file",
@@ -87,12 +91,13 @@ export const useMhlVerifyStore = create<MhlVerifyState>((set, get) => ({
     const path = pathArg ?? get().path;
     const mode = modeArg ?? get().mode;
     if (!path.trim()) return;
+    const run = ++latestVerify;
     set({ path, mode, busy: true, error: null, reports: null });
     try {
       const result = mode === "file" ? [await verifyMhl(path)] : await verifyMhlsInFolder(path);
-      set({ reports: result, busy: false });
+      if (run === latestVerify) set({ reports: result, busy: false });
     } catch (err) {
-      set({ error: String(err), busy: false });
+      if (run === latestVerify) set({ error: String(err), busy: false });
     }
   },
 }));

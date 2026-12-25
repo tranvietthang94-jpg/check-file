@@ -19,7 +19,6 @@ import {
   startMediaScan,
   startTransferGroup,
   explorerFrontendReady,
-  installExplorerIntegration,
 } from "./lib/tauri";
 import { useDisksStore } from "./state/disksStore";
 import { useTransfersStore } from "./state/transfersStore";
@@ -48,6 +47,8 @@ import { DiskContextMenu, type DiskContextMenuItem } from "./components/DiskCont
 import { ArrowLeftRight, ChevronDown, HardDrive, History, Info, Menu, FileText, Settings } from "./components/icons";
 import { pathLabel, formatBytes } from "./lib/format";
 import { notifyTransfer } from "./lib/notify";
+import { ensureExplorerMenu } from "./lib/explorerMenu";
+import { blockBrowserReload } from "./lib/browserGuards";
 import type { DiskInfo, Endpoint } from "./types/disk";
 import type { TransferJob } from "./types/job";
 import type { GroupJobAddedEventPayload, TransferGroup, TransferGroupMode } from "./types/transferGroup";
@@ -85,7 +86,7 @@ function App() {
   const [aboutOpen, setAboutOpen] = useState(false);
   const [startTransferError, setStartTransferError] = useState<string | null>(null);
   const [endpointStoresReady, setEndpointStoresReady] = useState(false);
-  const autoEjectedGroups = useRef(new Set<string>());
+  const autoEjectHandledGroups = useRef(new Set<string>());
   // Matches OffShoot's own hamburger menu -- Transfer Logs/Reports/Settings
   // open as their own windows from here rather than living permanently
   // stacked in the Transfers view.
@@ -123,7 +124,8 @@ function App() {
   const applyCancelled = useTransfersStore((s) => s.applyCancelled);
   const applyBrokenMedia = useTransfersStore((s) => s.applyBrokenMedia);
   const clearBrokenMediaAlert = useTransfersStore((s) => s.clearBrokenMediaAlert);
-  const setResumeBlockedReason = useTransfersStore((s) => s.setResumeBlockedReason);
+  const setActionError = useTransfersStore((s) => s.setActionError);
+  const setResumed = useTransfersStore((s) => s.setResumed);
 
   const groups = useGroupsStore((s) => s.groups);
   const setGroupMeta = useGroupsStore((s) => s.setGroupMeta);
@@ -188,21 +190,10 @@ function App() {
     forceUnderscores: organizeForceUnderscores,
   };
 
-  // First launch on Windows: add the Explorer right-click menu once. The flag
-  // keeps a later uninstall from Preferences from being undone on next start.
   // Release builds only, so `tauri dev` never registers target\debug's exe.
   useEffect(() => {
-    const key = "offloadkit-explorer-auto-installed-v1";
-    if (
-      !import.meta.env.PROD ||
-      !navigator.userAgent.includes("Windows") ||
-      localStorage.getItem(key)
-    ) {
-      return;
-    }
-    installExplorerIntegration()
-      .then(() => localStorage.setItem(key, "1"))
-      .catch(console.error);
+    if (!import.meta.env.PROD || !navigator.userAgent.includes("Windows")) return;
+    ensureExplorerMenu().catch(console.error);
   }, []);
 
   useEffect(() => {
@@ -224,6 +215,10 @@ function App() {
     window.addEventListener("keydown", handleShortcut);
     return () => window.removeEventListener("keydown", handleShortcut);
   }, []);
+
+  // A reload would lose every running job from view: jobs live only in memory,
+  // so the copy would go on with no way to see or cancel it.
+  useEffect(() => (import.meta.env.PROD ? blockBrowserReload() : undefined), []);
 
   useEffect(() => {
     let disposed = false;
@@ -250,26 +245,14 @@ function App() {
 
   useEffect(() => {
     if (!endpointStoresReady || !explorerListenersReady) return;
-    let started = false;
-    const start = () => {
-      if (started) return;
-      if (!useSettingsStore.persist.hasHydrated() || !useOrganizeStore.persist.hasHydrated()) {
-        return;
-      }
-      started = true;
-      markExplorerReady()
-        .then(explorerFrontendReady)
-        .catch((error) =>
-          receiveExplorerError({ id: "explorer-frontend-ready", message: String(error) }),
-        );
-    };
-    const unlistenSettings = useSettingsStore.persist.onFinishHydration(start);
-    const unlistenOrganize = useOrganizeStore.persist.onFinishHydration(start);
-    start();
-    return () => {
-      unlistenSettings();
-      unlistenOrganize();
-    };
+    // Settings and Organize are read from localStorage synchronously on import.
+    // Do not wait for `hasHydrated()`: it stays false for good when the stored
+    // JSON is corrupt, and the stores then simply run on their defaults.
+    markExplorerReady()
+      .then(explorerFrontendReady)
+      .catch((error) =>
+        receiveExplorerError({ id: "explorer-frontend-ready", message: String(error) }),
+      );
   }, [
     endpointStoresReady,
     explorerListenersReady,
@@ -340,8 +323,13 @@ function App() {
         sourcePath: payload.source,
         selectedPaths: payload.selectedPaths,
         destinationPath: payload.destination,
-        verificationMode: useSettingsStore.getState().verificationMode,
-        checksumAlgorithm: useSettingsStore.getState().checksumAlgorithm,
+        // The job's own values: a relay or a resumed job can run with other
+        // settings than the ones currently selected.
+        verificationMode: payload.verificationMode ?? useSettingsStore.getState().verificationMode,
+        checksumAlgorithm:
+          payload.checksumAlgorithm ?? useSettingsStore.getState().checksumAlgorithm,
+        sourceName: payload.sourceName,
+        organize: payload.organize,
         status: "queued",
         currentFile: "",
         bytesCopied: 0,
@@ -359,7 +347,7 @@ function App() {
         missingFiles: [],
         pendingBrokenMedia: null,
         sourceVolumeSignature: payload.sourceVolumeSignature,
-        resumeBlockedReason: null,
+        actionError: null,
       });
     }
 
@@ -373,10 +361,7 @@ function App() {
 
     function handleCopyComplete(payload: Parameters<typeof applyComplete>[0]) {
       applyComplete(payload);
-      // The backend writes the transfer log/MHL right after emitting this
-      // event, on the same thread -- usually already on disk by the time
-      // this handler runs, but the panel also offers a manual refresh in
-      // case this call ever races the write.
+      // The backend writes the transfer log and MHL before emitting this event.
       refreshTransferLogs();
 
       if (useSettingsStore.getState().desktopNotifications) {
@@ -392,6 +377,14 @@ function App() {
             "Phát hiện tệp bị thiếu ở đích",
             `${label}: ${payload.missingFiles.length} tệp không thấy trên đích sau khi truyền xong`,
           );
+        } else if (payload.brokenMediaFiles.length > 0 || payload.moveDeleteFailed.length > 0) {
+          const warnings = [
+            payload.brokenMediaFiles.length > 0 &&
+              `${payload.brokenMediaFiles.length} tệp hỏng (0 byte) ở nguồn`,
+            payload.moveDeleteFailed.length > 0 &&
+              `${payload.moveDeleteFailed.length} tệp không xóa được ở nguồn`,
+          ].filter(Boolean);
+          notifyTransfer("Lượt truyền hoàn tất nhưng có cảnh báo", `${label}: ${warnings.join(", ")}`);
         } else {
           notifyTransfer(
             "Lượt truyền hoàn tất",
@@ -437,54 +430,54 @@ function App() {
     refreshTransferLogs,
   ]);
 
+  // Each group gets one chance, decided when it completes. If the feature is
+  // off or the card is already gone then, it must not fire later at whatever
+  // card is mounted at that letter by that time.
   useEffect(() => {
-    if (!autoEjectEnabled) return;
     for (const group of Object.values(groups)) {
       if (
-        autoEjectedGroups.current.has(group.id) ||
+        autoEjectHandledGroups.current.has(group.id) ||
         group.expectedJobCount === 0 ||
         group.jobIds.length !== group.expectedJobCount
       )
         continue;
       const groupJobs = group.jobIds.map((id) => jobs[id]);
       if (groupJobs.some((job) => !job || job.status !== "complete")) continue;
-      if (
-        groupJobs.some(
-          (job) =>
-            job.failedFiles.length > 0 ||
-            job.missingFiles.length > 0 ||
-            job.moveDeleteFailed.length > 0 ||
-            job.brokenMediaFiles.length > 0,
-        )
-      )
-        continue;
-      const sourcePath = groupJobs[0].sourcePath;
+      const clean = groupJobs.every(
+        (job) =>
+          job.failedFiles.length === 0 &&
+          job.missingFiles.length === 0 &&
+          job.moveDeleteFailed.length === 0 &&
+          job.brokenMediaFiles.length === 0,
+      );
+      const { sourcePath, sourceVolumeSignature } = groupJobs[0];
       const normalizedSource = sourcePath.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
       const disk = disks.find((candidate) => {
         if (!candidate.isRemovable) return false;
         const mount = candidate.mountPoint.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
         return normalizedSource === mount || normalizedSource.startsWith(`${mount}/`);
       });
-      if (!disk) continue;
+      if (!autoEjectEnabled || !clean || !disk) {
+        autoEjectHandledGroups.current.add(group.id);
+        continue;
+      }
       // Another group may still be reading or writing this disk; the effect
       // runs again when its jobs change.
       if (isDiskBusy(disk, Object.values(jobs))) continue;
-      autoEjectedGroups.current.add(group.id);
+      autoEjectHandledGroups.current.add(group.id);
       const testEject = (window as Window & { __OFFLOADKIT_TEST_EJECT__?: (mount: string) => void })
         .__OFFLOADKIT_TEST_EJECT__;
-      const eject = testEject ? Promise.resolve(testEject(disk.mountPoint)) : ejectDisk(disk.mountPoint);
-      // One attempt only: retrying on every later change could hit a
-      // different card mounted at the same letter.
-      eject.catch((error) => console.error(error));
+      // An ejected card reads as "safe to wipe", so an unknown signature is a no.
+      getVolumeSignature(sourcePath)
+        .then((signature) => {
+          if (!signature || signature !== sourceVolumeSignature) return;
+          return testEject ? testEject(disk.mountPoint) : ejectDisk(disk.mountPoint);
+        })
+        .catch(console.error);
     }
   }, [autoEjectEnabled, disks, groups, jobs]);
 
-  async function handleStartGroup(
-    source: Endpoint,
-    destinationEndpoints: Endpoint[],
-    mode: TransferGroupMode,
-    moveAfterTransfer: boolean,
-  ) {
+  function validateTransfer(source: Endpoint, destinationEndpoints: Endpoint[]) {
     if (!source.path.trim()) {
       throw new Error(`Nguồn “${endpointLabel(source, disks)}” chưa có đường dẫn thư mục.`);
     }
@@ -507,6 +500,31 @@ function App() {
     })) {
       throw new Error(`Nguồn “${endpointLabel(source, disks)}” và một Đích đang trùng hoặc chồng lấn đường dẫn.`);
     }
+    const destinationRoots = destinationEndpoints.map((d) => normalizeTransferPath(d.path));
+    if (new Set(destinationRoots).size !== destinationRoots.length) {
+      throw new Error("Hai Đích đang trỏ tới cùng một thư mục nên chỉ có một bản sao thật. Hãy đổi thư mục của một Đích.");
+    }
+    const sourceKey = (path: string, selectedPaths?: string[]) =>
+      [path, ...(selectedPaths ?? []).slice().sort()].map(normalizeTransferPath).join("|");
+    const alreadyRunning = Object.values(jobs).some(
+      (job) =>
+        (job.status === "queued" || job.status === "copying") &&
+        sourceKey(job.sourcePath, job.selectedPaths) === sourceKey(source.path, source.selectedPaths) &&
+        destinationRoots.includes(normalizeTransferPath(job.destinationPath)),
+    );
+    if (alreadyRunning) {
+      throw new Error(
+        `Nguồn “${endpointLabel(source, disks)}” đang được truyền tới Đích này rồi. Hãy xóa nó khỏi danh sách Nguồn hoặc chờ lượt truyền xong.`,
+      );
+    }
+  }
+
+  async function handleStartGroup(
+    source: Endpoint,
+    destinationEndpoints: Endpoint[],
+    mode: TransferGroupMode,
+    moveAfterTransfer: boolean,
+  ) {
     const groupId = await startTransferGroup(
       source.path,
       source.selectedPaths ?? null,
@@ -537,17 +555,25 @@ function App() {
   // Destination independently); Cascade starts one chain per Source through
   // every Destination in the order the Destinations list is currently in.
   async function handleAddTransfers(mode: TransferGroupMode, moveAfterTransfer: boolean) {
+    const started: string[] = [];
     try {
+      // Every source is checked before the first one starts, so a fixable
+      // mistake never leaves half of them already running.
+      for (const source of sources) validateTransfer(source, destinations);
       for (const source of sources) {
         await handleStartGroup(source, destinations, mode, moveAfterTransfer);
+        started.push(endpointLabel(source, disks));
       }
     } catch (error) {
-      setStartTransferError(error instanceof Error ? error.message : String(error));
+      const message = error instanceof Error ? error.message : String(error);
+      setStartTransferError(
+        started.length > 0 ? `${message}\n\nĐã bắt đầu trước đó: ${started.join(", ")}.` : message,
+      );
     }
   }
 
   function handleCancelJob(jobId: string) {
-    cancelCopy(jobId).catch(console.error);
+    cancelCopy(jobId).catch((error) => setActionError(jobId, `Không hủy được: ${String(error)}`));
   }
 
   function handleCancelGroup(group: TransferGroup) {
@@ -558,14 +584,16 @@ function App() {
     try {
       await resolveBrokenMedia(jobId, proceed);
       clearBrokenMediaAlert(jobId);
+      setActionError(jobId, null);
     } catch (error) {
-      console.error(error);
+      setActionError(jobId, `Không gửi được lựa chọn: ${String(error)}`);
     }
   }
 
   // Resume = a fresh Parallel transfer over the exact same source →
-  // destination the job already used, with the same Verification/Checksum
-  // settings it was started with. Duplicate Detection (and, when the
+  // destination the job already used, with the same source name and
+  // Verification/Checksum/Organize settings it was started with (anything
+  // else would render another folder and copy everything again). Duplicate Detection (and, when the
   // algorithm matches, MHL Awareness) then naturally skips whatever that job
   // already got through, so only what's missing gets copied. Move is
   // deliberately never re-enabled here -- it shouldn't silently start
@@ -580,36 +608,45 @@ function App() {
   // local volume), there's nothing to contradict, so it fails open rather
   // than blocking Resume on ambiguity.
   async function handleResumeJob(job: TransferJob) {
+    if (useTransfersStore.getState().jobs[job.id]?.resumed) return;
+    setResumed(job.id, true);
+    setActionError(job.id, null);
     const currentSignature = await getVolumeSignature(job.sourcePath).catch(() => null);
     if (
       job.sourceVolumeSignature &&
       currentSignature &&
       currentSignature !== job.sourceVolumeSignature
     ) {
-      setResumeBlockedReason(
+      setResumed(job.id, false);
+      setActionError(
         job.id,
         "Ổ đĩa nguồn đã thay đổi kể từ khi lượt truyền này bắt đầu -- kết nối lại đúng ổ đĩa nguồn trước khi tiếp tục.",
       );
       return;
     }
-    setResumeBlockedReason(job.id, null);
 
-    const groupId = await startTransferGroup(
-      job.sourcePath,
-      job.selectedPaths ?? null,
-      [job.destinationPath],
-      "parallel",
-      job.verificationMode,
-      job.checksumAlgorithm,
-      job.sourceLabel,
-      organize,
-      false,
-      false,
-      effectiveLegacyChecksumAlgorithm,
-      saveLogToDestination,
-      createPerFileMhl,
-    );
-    setGroupMeta(groupId, "parallel", job.sourceLabel, [job.destinationLabel]);
+    const sourceName = job.sourceName ?? job.sourceLabel;
+    try {
+      const groupId = await startTransferGroup(
+        job.sourcePath,
+        job.selectedPaths ?? null,
+        [job.destinationPath],
+        "parallel",
+        job.verificationMode,
+        job.checksumAlgorithm,
+        sourceName,
+        job.organize ?? organize,
+        false,
+        false,
+        effectiveLegacyChecksumAlgorithm,
+        saveLogToDestination,
+        createPerFileMhl,
+      );
+      setGroupMeta(groupId, "parallel", sourceName, [job.destinationLabel]);
+    } catch (error) {
+      setResumed(job.id, false);
+      setActionError(job.id, `Không tiếp tục được: ${String(error)}`);
+    }
   }
 
   async function handleBrowse(path: string) {

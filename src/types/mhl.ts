@@ -2,6 +2,7 @@ export type MhlEntryStatus =
   | "verified"
   | "mismatch"
   | "missing"
+  | "unreadable"
   | "sizeMismatch"
   | "noChecksumRecorded";
 
@@ -28,4 +29,6 @@ export interface RepairPlan {
 export interface MhlVerifyReport {
   mhlPath: string;
   results: MhlEntryResult[];
+  /** Set when the .mhl itself could not be read or parsed; `results` is then empty. */
+  error?: string | null;
 }

@@ -7,7 +7,7 @@ export interface DiskContextMenuItem {
    * omit for items where no obviously-matching icon exists. */
   icon?: ReactNode;
   /** Omitted for a parent item that only exists to host `children` -- e.g.
-   * "Source Folder ▶" itself does nothing on click, only its submenu items do. */
+   * "Source Folder ▶" only opens its submenu on click. */
   onSelect?: () => void;
   disabled?: boolean;
   danger?: boolean;
@@ -41,7 +41,7 @@ function MenuItems({
   function focusFirstChild(index: number) {
     setOpenIndex(index);
     setTimeout(() => {
-      const parent = menuRef.current?.querySelectorAll<HTMLElement>(".context-menu-row")[index];
+      const parent = menuRef.current?.querySelectorAll<HTMLElement>(":scope > .context-menu-row")[index];
       const submenu = Array.from(parent?.children ?? []).find((child) =>
         (child as HTMLElement).querySelector(':scope > [role="menu"]'),
       ) as HTMLElement | undefined;
@@ -77,7 +77,10 @@ function MenuItems({
               }
             }}
             onClick={() => {
-              if (item.children) return;
+              if (item.children) {
+                focusFirstChild(i);
+                return;
+              }
               item.onSelect?.();
               onClose();
             }}
@@ -114,6 +117,16 @@ function MenuItems({
 export function DiskContextMenu({ x, y, items, onClose }: DiskContextMenuProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [position, setPosition] = useState({ x, y });
+
+  // Give focus back to whatever opened the menu. On unmount this runs before an
+  // input or dialog opened by the chosen item takes focus, so it never steals it.
+  useLayoutEffect(() => {
+    const menu = containerRef.current;
+    const opener = document.activeElement as HTMLElement | null;
+    return () => {
+      if (menu?.contains(document.activeElement)) opener?.focus();
+    };
+  }, []);
 
   useLayoutEffect(() => {
     const rect = containerRef.current?.getBoundingClientRect();

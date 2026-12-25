@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { confirm } from "@tauri-apps/plugin-dialog";
 import type { DiskInfo } from "../types/disk";
 import type {
   BrokenMediaEventPayload,
@@ -123,6 +124,14 @@ export function uninstallFinderIntegration(): Promise<FinderIntegrationStatus> {
 
 function hasTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+/** Asks before a destructive action. The dialog plugin replaces `window.confirm`
+ * with an async function, so inside Tauri `if (window.confirm(...))` is always true. */
+export async function confirmAction(message: string): Promise<boolean> {
+  return hasTauriRuntime()
+    ? confirm(message, { title: "OffloadKit", kind: "warning" })
+    : window.confirm(message);
 }
 
 function listenForExplorerEvent<T>(
@@ -267,6 +276,10 @@ export function resolveBrokenMedia(jobId: string, proceed: boolean): Promise<voi
 
 export function startMediaScan(folder: string): Promise<string> {
   return invoke<string>("start_media_scan", { folder });
+}
+
+export function cancelMediaScan(scanId: string): Promise<void> {
+  return invoke<void>("cancel_media_scan", { scanId });
 }
 
 export function onMediaScanItem(

@@ -46,7 +46,7 @@ function job(id: string, status: TransferJob["status"], overrides: Partial<Trans
     missingFiles: [],
     pendingBrokenMedia: null,
     sourceVolumeSignature: "fixture-volume",
-    resumeBlockedReason: null,
+    actionError: null,
     ...overrides,
   };
 }

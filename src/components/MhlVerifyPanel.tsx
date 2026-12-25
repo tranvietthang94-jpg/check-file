@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { confirmAction } from "../lib/tauri";
 import { useMhlVerifyStore } from "../state/mhlVerifyStore";
 import { useTransferLogStore } from "../state/transferLogStore";
 import { Panel } from "./ui/Panel";
@@ -14,6 +15,7 @@ const STATUS_LABEL: Record<MhlEntryStatus, string> = {
   verified: "Đã xác minh",
   mismatch: "Sai lệch mã băm",
   missing: "Bị thiếu",
+  unreadable: "Không đọc được",
   sizeMismatch: "Sai lệch kích thước",
   noChecksumRecorded: "Không có mã băm ghi nhận",
 };
@@ -22,6 +24,7 @@ const STATUS_TONE: Record<MhlEntryStatus, BadgeTone> = {
   verified: "green",
   mismatch: "red",
   missing: "red",
+  unreadable: "red",
   sizeMismatch: "orange",
   noChecksumRecorded: "neutral",
 };
@@ -46,16 +49,19 @@ function ReportCard({
         </span>
         <Badge
           tone={
-            problems.length > 0 ? "red" : unchecked > 0 || report.results.length === 0 ? "orange" : "green"
+            report.error || problems.length > 0 ? "red" : unchecked > 0 || report.results.length === 0 ? "orange" : "green"
           }
         >
-          {problems.length > 0
-            ? `${problems.length} vấn đề`
-            : unchecked > 0
-              ? `${unchecked} chưa kiểm checksum`
-              : `${report.results.length} hợp lệ`}
+          {report.error
+            ? "Không đọc được MHL"
+            : problems.length > 0
+              ? `${problems.length} vấn đề`
+              : unchecked > 0
+                ? `${unchecked} chưa kiểm checksum`
+                : `${report.results.length} hợp lệ`}
         </Badge>
       </div>
+      {report.error && <p className="mt-1 text-red-400">{report.error}</p>}
       <ul className="mt-1 flex flex-col gap-0.5">
         {report.results.map((r) => (
           <li key={r.relativePath} className="flex items-center justify-between gap-2">
@@ -106,6 +112,16 @@ export function MhlVerifyPanel() {
       delete (window as Window & { __OFFLOADKIT_MHL_TEST__?: unknown }).__OFFLOADKIT_MHL_TEST__;
     };
   }, []);
+
+  const confirmRepair = async (relativePath: string) => {
+    try {
+      if (await confirmAction(`Thay ${relativePath} và giữ bản lỗi làm evidence?`)) {
+        await repairSelected();
+      }
+    } catch (err) {
+      useMhlVerifyStore.setState({ error: String(err) });
+    }
+  };
 
   const requestRepair = (report: MhlVerifyReport, relativePath: string) => {
     const logs = useTransferLogStore.getState().logs;
@@ -206,11 +222,7 @@ export function MhlVerifyPanel() {
           </div>
           <Button
             disabled={!selectedCandidateRoot || busy}
-            onClick={() => {
-              if (window.confirm(`Thay ${repairPlan.relativePath} và giữ bản lỗi làm evidence?`)) {
-                void repairSelected();
-              }
-            }}
+            onClick={() => void confirmRepair(repairPlan.relativePath)}
           >
             Xác nhận sửa
           </Button>

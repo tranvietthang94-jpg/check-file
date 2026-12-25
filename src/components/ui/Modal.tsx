@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useRef, type KeyboardEvent, type ReactNode } from "react";
 import { Panel } from "./Panel";
 import { SectionHeading } from "./SectionHeading";
 import { IconButton } from "./IconButton";
@@ -13,6 +13,29 @@ interface ModalProps {
   panelClassName?: string;
 }
 
+const FOCUSABLE =
+  'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])';
+
+/** Keeps Tab inside the dialog. An unchecked radio is skipped by Tab anyway,
+ * so it can't count as the last stop. */
+function trapTab(e: KeyboardEvent<HTMLElement>) {
+  if (e.key !== "Tab") return;
+  const stops = Array.from(e.currentTarget.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
+    (el) => !(el instanceof HTMLInputElement && el.type === "radio" && !el.checked),
+  );
+  if (stops.length === 0) return;
+  const first = stops[0];
+  const last = stops[stops.length - 1];
+  const active = document.activeElement;
+  if (e.shiftKey && (active === first || active === e.currentTarget)) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && active === last) {
+    e.preventDefault();
+    first.focus();
+  }
+}
+
 /** Shared centered-dialog shell (backdrop + close-X header row) -- extracted
  * from `PreferencesModal`'s original inline markup so `TransferLogPanel` and
  * `ReportsPanel` (moved behind the app menu, matching OffShoot's own
@@ -22,9 +45,17 @@ export function Modal({ open, onClose, title, children, panelClassName }: ModalP
 
   useEffect(() => {
     if (!open) return;
-    // Move keyboard focus into the dialog unless a child already took it (autoFocus).
-    if (!dialogRef.current?.contains(document.activeElement)) dialogRef.current?.focus();
-    const onKey = (e: KeyboardEvent) => {
+    // Move keyboard focus into the dialog unless a child already took it
+    // (autoFocus), and give it back to whatever had it on close.
+    if (dialogRef.current?.contains(document.activeElement)) return;
+    const opener = document.activeElement as HTMLElement | null;
+    dialogRef.current?.focus();
+    return () => opener?.focus();
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
     window.addEventListener("keydown", onKey);
@@ -42,6 +73,7 @@ export function Modal({ open, onClose, title, children, panelClassName }: ModalP
       aria-modal="true"
       aria-label={String(title)}
       onClick={onClose}
+      onKeyDown={trapTab}
     >
       <Panel
         className={`modal-panel shadow-2xl shadow-black/50 flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden ${panelClassName ?? ""}`}

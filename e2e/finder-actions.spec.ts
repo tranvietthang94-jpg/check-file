@@ -88,6 +88,29 @@ test.describe("macOS Finder preference", () => {
     await expect(page.getByRole("status")).toContainText("Đã tắt Finder Quick Actions");
   });
 
+  test("shows the guidance returned when macOS did not refresh its menus", async ({ page }) => {
+    await page.addInitScript(() => {
+      const hook = (window as Window & {
+        __OFFLOADKIT_TEST_FINDER_INTEGRATION__?: {
+          status: () => Promise<Record<string, unknown>>;
+          install: () => Promise<Record<string, unknown>>;
+        };
+      }).__OFFLOADKIT_TEST_FINDER_INTEGRATION__!;
+      const readStatus = hook.status;
+      let installed = false;
+      hook.status = async () => ({ ...(await readStatus()), installed, healthy: installed });
+      hook.install = async () => {
+        installed = true;
+        return { ...(await hook.status()), message: "hãy mở lại Finder" };
+      };
+    });
+    await openGeneralPreferences(page);
+
+    await page.getByRole("checkbox", { name: "Bật Finder Quick Actions" }).check();
+
+    await expect(page.getByRole("status")).toContainText("Đã bật Finder Quick Actions. hãy mở lại Finder");
+  });
+
   test("shows Applications guidance from a misplaced status", async ({ page }) => {
     await page.addInitScript(() => {
       const testWindow = window as Window & {

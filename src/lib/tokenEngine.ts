@@ -70,18 +70,39 @@ function dateTokens(prefix: string, d: Date): [string, string][] {
   ];
 }
 
+const ILLEGAL_CHARS = /[<>:"/\\|?*\u0000-\u001f\u007f-\u009f]/g;
+
+/** Mirror of `organize::sanitize_token_value`: a value never adds a folder level. */
+function sanitizeTokenValue(value: string): string {
+  return value.replace(ILLEGAL_CHARS, "_");
+}
+
+/** Mirror of `organize::clean_template_path`: only the template's own `/` and
+ * `\` separate folders, and each segment loses trailing dots and spaces. */
+function cleanTemplatePath(rendered: string): string {
+  return rendered
+    .split(/[/\\]/)
+    .map((segment) => segment.trim().replace(/[. ]+$/, ""))
+    .filter((segment) => segment !== "")
+    .map(sanitizeTokenValue)
+    .join("/");
+}
+
 export function renderTemplate(template: string, ctx: TokenPreviewContext): string {
+  const sourceName = sanitizeTokenValue(ctx.sourceName);
+  const reel = sanitizeTokenValue(ctx.reel ?? "");
+  const camera = sanitizeTokenValue(ctx.camera ?? "");
   const tokens: [string, string][] = [
-    ["{Source Name}", ctx.sourceName],
+    ["{Source Name}", sourceName],
     ["{Counter}", pad(ctx.counter, ctx.counterPadding)],
-    ["{Filename}", ctx.fileStem],
+    ["{Filename}", sanitizeTokenValue(ctx.fileStem)],
     ["{File Counter}", pad(ctx.counter, 5)],
-    ["{File Extension}", ctx.fileExtension],
-    ["{Reel}", ctx.reel ?? ""],
-    ["{Camera}", ctx.camera ?? ""],
-    ["{reel}", ctx.reel ?? ""],
-    ["{camera}", ctx.camera ?? ""],
-    ["{source}", ctx.sourceName],
+    ["{File Extension}", sanitizeTokenValue(ctx.fileExtension)],
+    ["{Reel}", reel],
+    ["{Camera}", camera],
+    ["{reel}", reel],
+    ["{camera}", camera],
+    ["{source}", sourceName],
     ["{counter}", pad(ctx.counter, ctx.counterPadding)],
     // `{date:YYYY-MM-DD}` contains the `{date}` prefix, so it is replaced first.
     ["{date:YYYY-MM-DD}", isoDate(ctx.jobStarted)],
@@ -93,7 +114,7 @@ export function renderTemplate(template: string, ctx: TokenPreviewContext): stri
     ...dateTokens("Content ", ctx.now),
     ...ctx.elements
       .filter((e) => e.name.trim() !== "")
-      .map((e): [string, string] => [`{${e.name.trim()}}`, e.value]),
+      .map((e): [string, string] => [`{${e.name.trim()}}`, sanitizeTokenValue(e.value)]),
   ];
 
   let rendered = template;
@@ -110,19 +131,23 @@ function buildFileName(
   const original = ctx.fileExtension ? `${ctx.fileStem}.${ctx.fileExtension}` : ctx.fileStem;
   if (!template) return original;
   const rendered = renderTemplate(template, ctx);
+  if (rendered.trim() === "") return original;
   if (!ctx.fileExtension || template.includes("{File Extension}")) return rendered;
   return `${rendered}.${ctx.fileExtension}`;
 }
 
 /** Renders a sample destination path for the Organize panel's live preview. */
 export function previewDestinationPath(settings: OrganizeSettings, ctx: TokenPreviewContext): string {
-  const fileName = buildFileName(settings.renameTemplate, ctx);
+  const original = buildFileName(null, ctx);
+  const fileName = settings.renameTemplate
+    ? cleanTemplatePath(buildFileName(settings.renameTemplate, ctx)) || original
+    : original;
 
   let folder = "";
   if (settings.flatten) {
     folder = "";
   } else if (settings.folderTemplate) {
-    folder = renderTemplate(settings.folderTemplate, ctx);
+    folder = cleanTemplatePath(renderTemplate(settings.folderTemplate, ctx));
   } else {
     folder = "CLIP"; // illustrative stand-in for "original subfolder structure"
   }

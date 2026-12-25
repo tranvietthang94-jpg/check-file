@@ -13,6 +13,7 @@ import {
   uninstallExplorerIntegration,
   uninstallFinderIntegration,
 } from "../../lib/tauri";
+import { rememberExplorerMenuChoice } from "../../lib/explorerMenu";
 
 export function GeneralPreferences() {
   const preventSleep = useSettingsStore((s) => s.preventSleep);
@@ -36,7 +37,15 @@ export function GeneralPreferences() {
   useEffect(() => {
     if (!isWindows) return;
     explorerIntegrationStatus()
-      .then((status) => setExplorerEnabled(status.healthy))
+      .then((status) => {
+        // Installed, not healthy: a stale menu must still be possible to turn off.
+        setExplorerEnabled(status.installed);
+        if (status.installed && !status.healthy) {
+          setExplorerError(
+            "Menu chuột phải OffloadKit đang thiếu mục hoặc trỏ tới bản ứng dụng khác. Tắt rồi bật lại để cài lại.",
+          );
+        }
+      })
       .catch((error) => setExplorerError(String(error)));
   }, [isWindows]);
 
@@ -81,6 +90,7 @@ export function GeneralPreferences() {
       if (enabled ? !changed.healthy || !readBack.healthy : readBack.installed) {
         throw new Error(readBack.message ?? "Không thể xác nhận trạng thái Windows Explorer Integration.");
       }
+      rememberExplorerMenuChoice(enabled);
       setExplorerEnabled(enabled);
     } catch (error) {
       setExplorerError(String(error));
@@ -112,9 +122,8 @@ export function GeneralPreferences() {
         );
       }
       setFinderEnabled(enabled);
-      setFinderSuccess(
-        enabled ? "Đã bật Finder Quick Actions." : "Đã tắt Finder Quick Actions.",
-      );
+      const done = enabled ? "Đã bật Finder Quick Actions." : "Đã tắt Finder Quick Actions.";
+      setFinderSuccess(changed.message ? `${done} ${changed.message}` : done);
     } catch (error) {
       setFinderEnabled(previousEnabled);
       setFinderError(String(error));

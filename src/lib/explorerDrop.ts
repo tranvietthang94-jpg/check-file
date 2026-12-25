@@ -6,6 +6,12 @@ export type ExplorerDropPlan =
   | { kind: "destination-path"; path: string }
   | { kind: "error"; message: string };
 
+/** Real file drags carry no path here: the webview hides it, and Tauri's native
+ * drop event needs `dragDropEnabled`, which would break the app's own HTML5
+ * disk drags on Windows. So point to the ways that do work. */
+const UNREADABLE_DROP =
+  "Không đọc được đường dẫn của mục vừa thả. Hãy dùng nút “+” ở cột còn trống, mục “Thư mục Nguồn/Đích” trong menu của ổ đĩa, hoặc menu chuột phải trong Explorer/Finder.";
+
 export function isExplorerFileDrag(transfer: DataTransfer): boolean {
   const types = Array.from(transfer.types);
   if (
@@ -22,7 +28,7 @@ export function planExplorerDrop(role: "source" | "destination", transfer: DataT
   if (!isExplorerFileDrag(transfer)) return null;
   const paths = pathsFromDataTransfer(transfer);
   if (paths.length === 0) {
-    return { kind: "error", message: "Không đọc được đường dẫn. Hãy thả tệp hoặc thư mục từ Explorer." };
+    return { kind: "error", message: UNREADABLE_DROP };
   }
   const { fileCount, directoryCount } = entryKinds(transfer);
   if (role === "destination") {
@@ -56,29 +62,40 @@ export function pathsFromDataTransfer(transfer: DataTransfer): string[] {
 function pathsFromUriList(value: string): string[] {
   const paths: string[] = [];
   for (const line of value.split(/\r?\n/)) {
-    const path = uriToWindowsPath(line.trim());
+    const path = uriToPath(line.trim());
     if (path) paths.push(path);
   }
   return paths;
 }
 
-function uriToWindowsPath(value: string): string {
+function uriToPath(value: string): string {
   if (!value || value.startsWith("#")) return "";
   if (isWindowsPath(value)) return cleanPath(value.replace(/\//g, "\\"));
   if (!value.toLowerCase().startsWith("file:")) return "";
-  let rest = value.slice("file:".length).replace(/^\/+/, "");
-  if (rest.toLowerCase().startsWith("localhost/")) rest = rest.slice("localhost/".length);
+  let rest = value.slice("file:".length);
   try {
     rest = decodeURIComponent(rest);
   } catch {
     return "";
   }
-  if (isWindowsPath(rest)) return cleanPath(rest.replace(/\//g, "\\"));
-  if (rest.includes("/")) return cleanPath(`\\\\${rest.replace(/\//g, "\\")}`);
-  return "";
+  // An empty host or `localhost` means a local path; any other host is a UNC share.
+  rest = rest.replace(/^\/\/(localhost)?(?=\/)/i, "");
+  const withoutSlashes = rest.replace(/^\/+/, "");
+  if (isWindowsPath(withoutSlashes)) return cleanPath(withoutSlashes.replace(/\//g, "\\"));
+  if (rest.startsWith("//")) {
+    return withoutSlashes.includes("/") ? cleanPath(`\\\\${withoutSlashes.replace(/\//g, "\\")}`) : "";
+  }
+  return rest.startsWith("/") ? cleanPath(rest) : "";
 }
 
 export function commonParent(paths: string[]): string {
+  // The split below joins with `\`; a macOS path goes back to `/`.
+  return paths[0]?.startsWith("/")
+    ? commonWindowsParent(paths).replace(/\\/g, "/") || "/"
+    : commonWindowsParent(paths);
+}
+
+function commonWindowsParent(paths: string[]): string {
   const parts = paths.map(splitWindowsPath);
   if (parts.some((part) => part.length === 0)) return "";
   const shortest = Math.min(...parts.map((part) => part.length));

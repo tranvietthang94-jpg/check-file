@@ -3,15 +3,25 @@ import { Modal } from "./ui/Modal";
 import { Button } from "./ui/Button";
 import { disconnectNetworkDrive, listDisks, mapNetworkDrive } from "../lib/tauri";
 import { useDisksStore } from "../state/disksStore";
+import { useTransfersStore } from "../state/transfersStore";
 
 interface NetworkDriveDialogProps {
   mode: "map" | "disconnect";
   onClose: () => void;
 }
 
+function driveInUse(root: string): boolean {
+  const onDrive = (path: string) => path.replace(/\//g, "\\").toUpperCase().startsWith(root);
+  return Object.values(useTransfersStore.getState().jobs).some(
+    (job) =>
+      (job.status === "queued" || job.status === "copying") &&
+      (onDrive(job.sourcePath) || onDrive(job.destinationPath)),
+  );
+}
+
 /**
  * Maps or disconnects a Windows share. The form never asks for a password:
- * `net use` runs with the current Windows account, and the mapping is not saved.
+ * mapping uses the current Windows account and is not saved.
  */
 export function NetworkDriveDialog({ mode, onClose }: NetworkDriveDialogProps) {
   const setDisks = useDisksStore((s) => s.setDisks);
@@ -21,8 +31,15 @@ export function NetworkDriveDialog({ mode, onClose }: NetworkDriveDialogProps) {
   const [error, setError] = useState<string | null>(null);
 
   async function submit() {
-    setBusy(true);
     setError(null);
+    const root = `${letter.trim().charAt(0).toUpperCase()}:\\`;
+    // Windows only refuses while a file is open, which is not the case between
+    // two files or for a job still waiting in the queue.
+    if (mode === "disconnect" && driveInUse(root)) {
+      setError(`Ổ ${root} đang có lượt truyền. Hãy chờ xong hoặc hủy lượt truyền rồi mới ngắt.`);
+      return;
+    }
+    setBusy(true);
     try {
       if (mode === "map") {
         await mapNetworkDrive(letter.trim(), unc.trim());

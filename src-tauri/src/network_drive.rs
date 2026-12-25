@@ -1,6 +1,6 @@
 use std::env;
 
-/// Maps or disconnects a Windows network drive with `net use`.
+/// Maps a Windows network drive with `net use`.
 ///
 /// Arguments are passed as a separate argv list, never through a shell.
 /// The command does not accept or store a password: Windows uses the
@@ -88,8 +88,43 @@ fn map_validated(target: &NetworkDriveTarget) -> Result<(), String> {
 
 #[cfg(windows)]
 fn disconnect_validated(letter: char) -> Result<(), String> {
-    let drive = format!("{letter}:");
-    run_net(&["use", &drive, "/delete", "/y"])
+    use std::iter::once;
+
+    // WNetCancelConnection2W (mpr.dll) instead of `net use /delete`: with open
+    // files `net` asks a question on its console, and `/y` would answer it by
+    // cutting off a running transfer. This call just refuses, with a code that
+    // does not depend on the Windows language.
+    #[link(name = "mpr")]
+    extern "system" {
+        fn WNetCancelConnection2W(name: *const u16, flags: u32, force: i32) -> u32;
+    }
+    // Also forgets a mapping that was set to reconnect at sign-in, as
+    // `net use /delete` does.
+    const CONNECT_UPDATE_PROFILE: u32 = 1;
+
+    let drive: Vec<u16> = format!("{letter}:").encode_utf16().chain(once(0)).collect();
+    // SAFETY: `drive` is NUL-terminated UTF-16 and outlives the call.
+    match unsafe { WNetCancelConnection2W(drive.as_ptr(), CONNECT_UPDATE_PROFILE, 0) } {
+        0 => Ok(()),
+        code => Err(disconnect_error(letter, code)),
+    }
+}
+
+#[cfg(windows)]
+fn disconnect_error(letter: char, code: u32) -> String {
+    const ERROR_NOT_CONNECTED: u32 = 2250;
+    const ERROR_OPEN_FILES: u32 = 2401;
+    const ERROR_DEVICE_IN_USE: u32 = 2404;
+    match code {
+        ERROR_OPEN_FILES | ERROR_DEVICE_IN_USE => format!(
+            "Ổ {letter}: đang có tệp mở, có thể do một lượt truyền đang chạy, nên chưa ngắt. Đóng các tệp đó rồi thử lại."
+        ),
+        ERROR_NOT_CONNECTED => format!("Ổ {letter}: không phải ổ mạng đang kết nối."),
+        _ => format!(
+            "Không ngắt được ổ {letter}: {}",
+            std::io::Error::from_raw_os_error(code as i32)
+        ),
+    }
 }
 
 #[cfg(not(windows))]
@@ -106,6 +141,8 @@ fn disconnect_validated(_letter: char) -> Result<(), String> {
 fn run_net(args: &[&str]) -> Result<(), String> {
     let output = std::process::Command::new("net")
         .args(args)
+        // Any question from `net` then fails at once instead of hanging.
+        .stdin(std::process::Stdio::null())
         .output()
         .map_err(|err| format!("Không chạy được net use: {err}"))?;
     if output.status.success() {
@@ -128,6 +165,16 @@ fn run_net(args: &[&str]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_with_open_files_is_reported_as_busy_not_as_a_generic_failure() {
+        for code in [2401, 2404] {
+            assert!(disconnect_error('Z', code).contains("đang có tệp mở"));
+        }
+        assert!(!disconnect_error('Z', 2250).contains("đang có tệp mở"));
+        assert!(!disconnect_error('Z', 5).contains("đang có tệp mở"));
+    }
 
     #[test]
     fn map_accepts_a_drive_letter_and_unc_share() {

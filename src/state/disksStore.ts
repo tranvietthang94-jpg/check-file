@@ -15,7 +15,14 @@ export function normalizeWindowsPath(path: string): string {
   return normalized.replace(/\\+$/, "").toLowerCase();
 }
 
-function diskForPath(path: string, disks: DiskInfo[]): DiskInfo | undefined {
+function isSameOrInside(pathKey: string, folderKey: string): boolean {
+  return (
+    pathKey === folderKey ||
+    pathKey.startsWith(folderKey.endsWith("\\") ? folderKey : `${folderKey}\\`)
+  );
+}
+
+export function diskForPath(path: string, disks: DiskInfo[]): DiskInfo | undefined {
   const pathKey = normalizeWindowsPath(path);
   return [...disks]
     .sort(
@@ -23,13 +30,50 @@ function diskForPath(path: string, disks: DiskInfo[]): DiskInfo | undefined {
         normalizeWindowsPath(right.mountPoint).length -
         normalizeWindowsPath(left.mountPoint).length,
     )
-    .find((disk) => {
-      const mountKey = normalizeWindowsPath(disk.mountPoint);
-      return (
-        pathKey === mountKey ||
-        pathKey.startsWith(mountKey.endsWith("\\") ? mountKey : `${mountKey}\\`)
-      );
-    });
+    .find((disk) => isSameOrInside(pathKey, normalizeWindowsPath(disk.mountPoint)));
+}
+
+/** A whole folder already contains every item selected inside it, so it takes
+ * their place instead of sitting beside (or being dropped for) them. */
+function withoutSelectionsInside(sources: Endpoint[], folder: string): Endpoint[] {
+  const folderKey = normalizeWindowsPath(folder);
+  return sources.filter(
+    (source) =>
+      !source.selectedPaths || !isSameOrInside(normalizeWindowsPath(source.path), folderKey),
+  );
+}
+
+/** Points an endpoint at another folder. The disk and id follow the path (a
+ * disk id left behind would clash with that disk being added later), and a
+ * selection made under the old folder no longer applies. */
+function movedEndpoint(endpoint: Endpoint, path: string, disks: DiskInfo[]): Endpoint {
+  const moved = pathEndpoint(path, disks, endpoint.isAutoLabel);
+  return {
+    ...moved,
+    id: endpoint.id === moved.diskId ? endpoint.id : moved.id,
+    label: endpoint.label,
+  };
+}
+
+function moveEndpoint(
+  endpoints: Endpoint[],
+  endpointId: string,
+  path: string,
+  disks: DiskInfo[],
+): Endpoint[] {
+  const pathKey = normalizeWindowsPath(path);
+  return endpoints
+    .filter(
+      // Another card already on that folder would be the same endpoint twice.
+      (other) =>
+        other.id === endpointId ||
+        (other.selectedPaths
+          ? !isSameOrInside(normalizeWindowsPath(other.path), pathKey)
+          : normalizeWindowsPath(other.path) !== pathKey),
+    )
+    .map((endpoint) =>
+      endpoint.id === endpointId ? movedEndpoint(endpoint, path, disks) : endpoint,
+    );
 }
 
 function pathEndpoint(
@@ -122,13 +166,16 @@ export const useDisksStore = create<DisksState>((set, get) => ({
     // old label) by the next card mounted at the same drive letter.
     const present = new Set(disks.map((disk) => disk.id));
     const stale = (endpoint: Endpoint) => endpoint.diskId !== null && !present.has(endpoint.diskId);
-    const { sources, destinations } = get();
+    const { sources, destinations, hiddenDiskIds } = get();
+    // Same for hiding: the next card at that letter must be visible.
+    const stillHidden = hiddenDiskIds.filter((id) => present.has(id));
     if (!sources.some(stale) && !destinations.some(stale)) {
-      set({ disks });
+      set({ disks, hiddenDiskIds: stillHidden });
       return;
     }
     set({
       disks,
+      hiddenDiskIds: stillHidden,
       sources: sources.filter((endpoint) => !stale(endpoint)),
       destinations: destinations.filter((endpoint) => !stale(endpoint)),
     });
@@ -137,15 +184,16 @@ export const useDisksStore = create<DisksState>((set, get) => ({
   setEndpoints: (sources, destinations) => set({ sources, destinations }),
 
   addSource: (diskId) => {
-    if (!get().disks.some((disk) => disk.id === diskId)) return;
+    const disk = get().disks.find((d) => d.id === diskId);
+    if (!disk) return;
     set((state) => {
-      if (state.sources.some((s) => s.diskId === diskId)) return state;
-      const disk = get().disks.find((d) => d.id === diskId);
+      const sources = withoutSelectionsInside(state.sources, disk.mountPoint);
+      if (sources.some((s) => s.diskId === diskId)) return state;
       const isAutoLabel = useOrganizeStore.getState().autoLabel.enabled;
       return {
         sources: [
-          ...state.sources,
-          { id: diskId, diskId, label: "", path: disk?.mountPoint ?? "", isAutoLabel },
+          ...sources,
+          { id: diskId, diskId, label: "", path: disk.mountPoint, isAutoLabel },
         ],
       };
     });
@@ -171,11 +219,13 @@ export const useDisksStore = create<DisksState>((set, get) => ({
       return { ok: false, added: false, error: "Đường dẫn Source không được để trống." };
     }
     const pathKey = normalizeWindowsPath(path);
-    const existing = get().sources.find((source) => normalizeWindowsPath(source.path) === pathKey);
+    const existing = get().sources.find(
+      (source) => !source.selectedPaths && normalizeWindowsPath(source.path) === pathKey,
+    );
     if (existing) return { ok: true, added: false, endpoint: existing };
 
     const endpoint = pathEndpoint(path, get().disks, useOrganizeStore.getState().autoLabel.enabled);
-    set((state) => ({ sources: [...state.sources, endpoint] }));
+    set((state) => ({ sources: [...withoutSelectionsInside(state.sources, path), endpoint] }));
     get().recomputeAutoLabels();
     return { ok: true, added: true, endpoint };
   },
@@ -271,16 +321,14 @@ export const useDisksStore = create<DisksState>((set, get) => ({
       ),
     })),
 
-  setSourcePath: (endpointId, path) =>
-    set((state) => ({
-      sources: state.sources.map((s) => (s.id === endpointId ? { ...s, path } : s)),
-    })),
+  setSourcePath: (endpointId, path) => {
+    set((state) => ({ sources: moveEndpoint(state.sources, endpointId, path, state.disks) }));
+    get().recomputeAutoLabels();
+  },
 
   setDestinationPath: (endpointId, path) =>
     set((state) => ({
-      destinations: state.destinations.map((d) =>
-        d.id === endpointId ? { ...d, path } : d,
-      ),
+      destinations: moveEndpoint(state.destinations, endpointId, path, state.disks),
     })),
 
   reorderDestinations: (fromEndpointId, toEndpointId, placement = "before") =>
@@ -320,20 +368,31 @@ export const useDisksStore = create<DisksState>((set, get) => ({
     set((state) => {
       const now = new Date();
       const jobStarted = effectiveJobDate(now, dateOverride);
+      const manualLabels = new Set(
+        state.sources.filter((s) => !s.isAutoLabel).map((s) => s.label),
+      );
       let counter = autoLabel.startCounter;
       const sources = state.sources.map((s) => {
         if (!s.isAutoLabel) return s;
         const disk = state.disks.find((d) => d.id === s.diskId);
-        const label = renderTemplate(autoLabel.template, {
-          sourceName: disk?.name ?? pathLabel(s.path),
-          counter,
-          counterPadding: autoLabel.counterPadding,
-          fileStem: "",
-          fileExtension: "",
-          now,
-          jobStarted,
-          elements,
-        });
+        const render = () =>
+          renderTemplate(autoLabel.template, {
+            sourceName: disk?.name ?? pathLabel(s.path),
+            counter,
+            counterPadding: autoLabel.counterPadding,
+            fileStem: "",
+            fileExtension: "",
+            now,
+            jobStarted,
+            elements,
+          });
+        let label = render();
+        // A number the user typed by hand is taken. Without `{Counter}` in the
+        // template every number renders the same, so there is nothing to skip to.
+        while (/\{[Cc]ounter\}/.test(autoLabel.template) && manualLabels.has(label)) {
+          counter += 1;
+          label = render();
+        }
         counter += 1;
         return { ...s, label };
       });
@@ -341,3 +400,14 @@ export const useDisksStore = create<DisksState>((set, get) => ({
     });
   },
 }));
+
+// Labels are sent as the source name, so they must follow every setting they render from.
+useOrganizeStore.subscribe((state, previous) => {
+  if (
+    state.autoLabel !== previous.autoLabel ||
+    state.dateOverride !== previous.dateOverride ||
+    state.elements !== previous.elements
+  ) {
+    useDisksStore.getState().recomputeAutoLabels();
+  }
+});

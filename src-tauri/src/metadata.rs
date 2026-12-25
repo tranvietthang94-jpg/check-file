@@ -1,5 +1,6 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -107,8 +108,22 @@ fn sidecar_path(name: &str) -> Option<PathBuf> {
     path.exists().then_some(path)
 }
 
+/// A command that runs without a window: on Windows a console program started
+/// by a GUI app would otherwise pop one up and take the focus.
+pub(crate) fn background_command(program: impl AsRef<OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 fn tool_responds(program: &Path) -> bool {
-    Command::new(program)
+    background_command(program)
         .arg("-version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -161,6 +176,8 @@ struct FfprobeStream {
     duration: Option<String>,
     #[serde(default)]
     tags: HashMap<String, String>,
+    #[serde(default)]
+    disposition: HashMap<String, i64>,
 }
 
 #[derive(Deserialize)]
@@ -181,7 +198,7 @@ fn parse_frame_rate(raw: &str) -> Option<f64> {
 /// blocking on (this mirrors the copy engine's own approach to bad files).
 pub fn probe_with_ffprobe(path: &Path) -> Option<MediaMetadata> {
     let ffprobe = ffprobe_path()?;
-    let output = Command::new(ffprobe)
+    let output = background_command(ffprobe)
         .args([
             "-v",
             "quiet",
@@ -196,8 +213,10 @@ pub fn probe_with_ffprobe(path: &Path) -> Option<MediaMetadata> {
     if !output.status.success() {
         return None;
     }
-    let parsed: FfprobeOutput = serde_json::from_slice(&output.stdout).ok()?;
+    metadata_from_ffprobe(&serde_json::from_slice(&output.stdout).ok()?)
+}
 
+fn metadata_from_ffprobe(parsed: &FfprobeOutput) -> Option<MediaMetadata> {
     let mut meta = MediaMetadata {
         duration_secs: parsed
             .format
@@ -207,9 +226,13 @@ pub fn probe_with_ffprobe(path: &Path) -> Option<MediaMetadata> {
         ..Default::default()
     };
 
+    let mut has_video = false;
     for stream in &parsed.streams {
         match stream.codec_type.as_deref() {
+            // Cover art and embedded previews are listed as video streams too.
+            Some("video") if has_video || stream.disposition.get("attached_pic") == Some(&1) => {}
             Some("video") => {
+                has_video = true;
                 meta.codec = stream.codec_name.clone();
                 meta.width = stream.width;
                 meta.height = stream.height;
@@ -241,12 +264,23 @@ fn exif_field_string(exif: &exif::Exif, tag: exif::Tag) -> Option<String> {
         .map(|f| f.display_value().to_string())
 }
 
+/// The EXIF reader loads a whole TIFF-based file into memory, so larger ones
+/// (multi-GB scans) are skipped. Camera RAW files stay well below this.
+const MAX_EXIF_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Reads EXIF tags for a photo. Works for JPEG and most camera RAW formats,
 /// since formats like ARW/NEF/DNG/CR2 are themselves TIFF-based containers
 /// that a spec-compliant EXIF reader can parse tags out of even without
 /// understanding the proprietary raw pixel data.
 pub fn read_exif_metadata(path: &Path) -> Option<MediaMetadata> {
+    read_exif_up_to(path, MAX_EXIF_FILE_BYTES)
+}
+
+fn read_exif_up_to(path: &Path, max_bytes: u64) -> Option<MediaMetadata> {
     let file = fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() > max_bytes {
+        return None;
+    }
     let mut reader = std::io::BufReader::new(file);
     let exif = exif::Reader::new().read_from_container(&mut reader).ok()?;
 
@@ -273,25 +307,40 @@ pub fn extract_metadata(path: &Path, kind: MediaKind) -> Option<MediaMetadata> {
     }
 }
 
-/// Generates a small JPEG thumbnail via ffmpeg: one frame ~1s in for video,
-/// a straight decode+scale for a still image. Camera RAW formats (ARW/CR2/
-/// NEF/...) commonly aren't decodable by stock ffmpeg builds, so this can
-/// legitimately fail for those -- the caller treats a `false` return as
-/// "no thumbnail available", not an error.
+/// Generates a small JPEG thumbnail via ffmpeg: one frame ~1s in for video
+/// (the first frame if it is shorter than that), a straight decode+scale for
+/// a still image. Camera RAW formats (ARW/CR2/NEF/...) commonly aren't
+/// decodable by stock ffmpeg builds, so this can legitimately fail for those
+/// -- the caller treats a `false` return as "no thumbnail available", not an
+/// error.
 fn generate_thumbnail(path: &Path, kind: MediaKind, out_path: &Path) -> bool {
     let Some(ffmpeg) = ffmpeg_path() else {
         return false;
     };
-    let mut cmd = Command::new(ffmpeg);
-    cmd.arg("-y");
-    if kind == MediaKind::Video {
-        cmd.args(["-ss", "1"]);
-    }
-    cmd.arg("-i").arg(path);
-    cmd.args(["-frames:v", "1", "-vf", "scale=320:-2", "-q:v", "4"]);
-    cmd.arg(out_path);
-    cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    cmd.status().map(|s| s.success()).unwrap_or(false)
+    let seeks: &[&[&str]] = if kind == MediaKind::Video {
+        &[&["-ss", "1"], &[]]
+    } else {
+        &[&[]]
+    };
+    // Seeking past the end exits successfully without writing anything.
+    seeks.iter().any(|seek| {
+        background_command(&ffmpeg)
+            .arg("-y")
+            .args(*seek)
+            .arg("-i")
+            .arg(path)
+            .args(["-frames:v", "1", "-vf", "scale=320:-2", "-q:v", "4"])
+            .arg(out_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+            && has_content(out_path)
+    })
+}
+
+fn has_content(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.len() > 0)
 }
 
 /// Cheap identity for the thumbnail cache -- (path, size, modified) rather
@@ -324,9 +373,18 @@ pub fn get_or_create_thumbnail_base64(
     if !matches!(kind, MediaKind::Video | MediaKind::Photo) {
         return None;
     }
-    let cache_path = cache_dir.join(format!("{}.jpg", cache_key(path, size, modified)));
-    if !cache_path.exists() && !generate_thumbnail(path, kind, &cache_path) {
-        return None;
+    let key = cache_key(path, size, modified);
+    let cache_path = cache_dir.join(format!("{key}.jpg"));
+    if !has_content(&cache_path) {
+        // Renamed into place only when complete: whatever sits under the cache
+        // name is served until the source file changes.
+        let temp_path = cache_dir.join(format!("{key}.{}.tmp.jpg", uuid::Uuid::new_v4()));
+        let ready = generate_thumbnail(path, kind, &temp_path)
+            && crate::atomic_file::replace_file(&temp_path, &cache_path).is_ok();
+        if !ready {
+            let _ = fs::remove_file(&temp_path);
+            return None;
+        }
     }
     let bytes = fs::read(&cache_path).ok()?;
     Some(BASE64.encode(bytes))
@@ -382,6 +440,108 @@ mod tests {
         let path = dir.path().join("not_really_a_photo.jpg");
         fs::write(&path, b"this is not valid image data").unwrap();
         assert!(read_exif_metadata(&path).is_none());
+    }
+
+    #[test]
+    fn cover_art_does_not_replace_the_real_stream() {
+        let probe = |json: &str| metadata_from_ffprobe(&serde_json::from_str(json).unwrap());
+        let video = probe(
+            r#"{"streams":[
+                {"codec_type":"video","codec_name":"hevc","width":3840,"height":2160,
+                 "r_frame_rate":"25/1","disposition":{"attached_pic":0}},
+                {"codec_type":"audio","codec_name":"aac","sample_rate":"48000","channels":2},
+                {"codec_type":"video","codec_name":"mjpeg","width":1280,"height":720,
+                 "disposition":{"attached_pic":1}},
+                {"codec_type":"video","codec_name":"mjpeg","width":640,"height":360}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(video.codec.as_deref(), Some("hevc"));
+        assert_eq!((video.width, video.height), (Some(3840), Some(2160)));
+        assert_eq!(video.frame_rate, Some(25.0));
+
+        let audio = probe(
+            r#"{"streams":[
+                {"codec_type":"video","codec_name":"mjpeg","width":600,"height":600,
+                 "disposition":{"attached_pic":1}},
+                {"codec_type":"audio","codec_name":"flac","sample_rate":"48000","channels":2}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(audio.codec.as_deref(), Some("flac"));
+        assert_eq!(audio.width, None);
+    }
+
+    #[test]
+    fn an_empty_cached_thumbnail_is_not_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("clip.mov");
+        fs::write(&clip, b"not decodable").unwrap();
+        let modified = SystemTime::UNIX_EPOCH;
+        let cached = cache
+            .path()
+            .join(format!("{}.jpg", cache_key(&clip, 13, modified)));
+        fs::write(&cached, b"").unwrap();
+        let thumbnail = || {
+            get_or_create_thumbnail_base64(&clip, MediaKind::Video, 13, modified, cache.path())
+        };
+
+        assert_eq!(thumbnail(), None);
+        assert_eq!(
+            fs::read_dir(cache.path()).unwrap().count(),
+            1,
+            "a failed attempt must leave no temporary file"
+        );
+
+        fs::write(&cached, b"jpeg").unwrap();
+        assert_eq!(thumbnail(), Some(BASE64.encode(b"jpeg")));
+    }
+
+    #[test]
+    fn a_clip_shorter_than_a_second_still_gets_a_thumbnail() {
+        let Some(ffmpeg) = ffmpeg_path() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("short.avi");
+        let made = background_command(ffmpeg)
+            .args(["-f", "lavfi", "-i", "color=red:s=320x180:r=25:d=0.2"])
+            .args(["-c:v", "mjpeg"])
+            .arg(&clip)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        assert!(get_or_create_thumbnail_base64(
+            &clip,
+            MediaKind::Video,
+            1,
+            SystemTime::UNIX_EPOCH,
+            dir.path()
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn a_tiff_based_photo_over_the_limit_is_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.dng");
+        // Little-endian TIFF with one tag: Model (0x0110), ASCII, "Cam".
+        let mut tiff = b"II*\0\x08\0\0\0\x01\0".to_vec();
+        tiff.extend_from_slice(b"\x10\x01\x02\0\x04\0\0\0Cam\0");
+        tiff.extend_from_slice(&[0; 4]);
+        fs::write(&path, &tiff).unwrap();
+
+        let len = tiff.len() as u64;
+        assert!(read_exif_up_to(&path, len)
+            .unwrap()
+            .camera_model
+            .unwrap()
+            .contains("Cam"));
+        assert!(read_exif_up_to(&path, len - 1).is_none());
     }
 
     #[test]

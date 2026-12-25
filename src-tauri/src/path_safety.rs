@@ -73,6 +73,24 @@ fn reject_link(path: &Path, kind: &str) -> io::Result<()> {
 }
 
 
+/// Links the folder `link` to `target`: a junction on Windows, where a symlink
+/// needs a privilege most accounts lack.
+#[cfg(test)]
+pub(crate) fn link_dir(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "mklink /J failed: {made:?}");
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -84,14 +102,7 @@ mod tests {
     fn a_junction_in_the_destination_is_still_rejected() {
         let root = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
-        let junction = root.path().join("linked");
-        let made = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(&junction)
-            .arg(outside.path())
-            .output()
-            .unwrap();
-        assert!(made.status.success(), "mklink /J failed: {made:?}");
+        link_dir(outside.path(), &root.path().join("linked"));
 
         let error = safe_destination(root.path(), Path::new("linked/clip.mov")).unwrap_err();
 

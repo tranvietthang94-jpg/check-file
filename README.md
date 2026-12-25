@@ -30,7 +30,8 @@ Download installers from the [Releases](https://github.com/tranvietthang94-jpg/c
 - Broken Media Detection for zero-byte source files.
 - Organize templates for folders, filenames, dates and counters.
 - Media Browser with metadata and thumbnails when bundled FFmpeg/FFprobe is available.
-- Windows Explorer integration (opt-in from Preferences):
+- Windows Explorer integration (added on first launch; turn it off in Preferences):
+  - The menu appears on files, folders, folder backgrounds and drives, for up to 100 selected items.
   - Set selected files or folders as Source, or a folder as Destination.
   - Copy selections through the native Windows File Drop clipboard and Paste them into a selected folder with the current verification settings.
   - Preserve selected-path layout, deduplicate repeated paths and prune nested selections.

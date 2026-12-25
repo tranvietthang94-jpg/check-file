@@ -5,7 +5,8 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Local, SecondsFormat, Utc};
+use quick_xml::errors::IllFormedError;
 use quick_xml::events::{BytesText, Event};
 use quick_xml::reader::Reader;
 use quick_xml::writer::Writer;
@@ -63,9 +64,8 @@ fn current_username() -> String {
 }
 
 fn current_hostname() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "unknown-host".to_string())
+    // Not `HOSTNAME`: that is a shell variable a macOS app never receives.
+    sysinfo::System::host_name().unwrap_or_else(|| "unknown-host".to_string())
 }
 
 fn write_text_element(
@@ -154,40 +154,71 @@ fn portable_path(relative_path: &str) -> String {
     }
 }
 
+fn is_mhl_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("mhl"))
+        // macOS leaves a binary `._name.mhl` beside files on exFAT and SMB.
+        && !path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("._"))
+}
+
+/// Writes `<stem>.mhl`, or the first free `<stem>_2.mhl`, `<stem>_3.mhl`, ...:
+/// an existing manifest is evidence and is never replaced.
+fn write_new_mhl(folder: &Path, stem: &str, xml: &str) -> io::Result<PathBuf> {
+    let mut path = folder.join(format!("{stem}.mhl"));
+    let mut counter = 2;
+    loop {
+        if !path.exists() {
+            match crate::atomic_file::write_atomic_new(&path, xml.as_bytes()) {
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                result => return result.map(|()| path),
+            }
+        }
+        path = folder.join(format!("{stem}_{counter}.mhl"));
+        counter += 1;
+    }
+}
+
 /// OffShoot's "Also create an MHL for each file" -- one small single-entry
 /// MHL per copied file, written next to that file (the common per-clip
 /// sidecar convention), in addition to the one combined MHL [`write_mhl`]
-/// already writes at the destination root. Best-effort per file: one
-/// unwritable entry (e.g. an unreadable parent dir) doesn't stop the rest.
+/// already writes at the destination root. Copied `.mhl` files get none of
+/// their own. Best-effort per file: one unwritable entry (e.g. an unreadable
+/// parent dir) doesn't stop the rest. Returns the files whose MHL could not
+/// be written.
 pub fn write_per_file_mhls(
     destination: &Path,
     entries: &[MhlFileEntry],
     started_at: SystemTime,
     finished_at: SystemTime,
 ) -> Vec<PathBuf> {
-    let mut written = Vec::new();
+    let mut failed = Vec::new();
     for entry in entries {
         let file_dest = destination.join(&entry.relative_path);
+        if is_mhl_file(&file_dest) {
+            continue;
+        }
         let (Some(parent), Some(file_name)) = (file_dest.parent(), file_dest.file_name()) else {
+            failed.push(file_dest);
             continue;
         };
-        let mhl_path = parent.join(format!("{}.mhl", file_name.to_string_lossy()));
         // An MHL is verified against its own folder, so the sidecar names the
         // file relative to itself, not to the destination root.
         let mut entry = entry.clone();
         entry.relative_path = file_name.to_string_lossy().into_owned();
         let xml = render_mhl(std::slice::from_ref(&entry), started_at, finished_at);
-        if crate::atomic_file::write_atomic(&mhl_path, xml.as_bytes()).is_ok() {
-            written.push(mhl_path);
+        if write_new_mhl(parent, &entry.relative_path, &xml).is_err() {
+            failed.push(file_dest);
         }
     }
-    written
+    failed
 }
 
 /// Writes the MHL for one completed transfer to the destination root,
 /// returning the path written. A no-op when there's nothing to record, e.g.
 /// a transfer that copied zero files (skips-only re-run of an already
-/// offloaded card).
+/// offloaded card). Named in local time, like the organize folders and reports.
 pub fn write_mhl(
     destination: &Path,
     entries: &[MhlFileEntry],
@@ -197,33 +228,28 @@ pub fn write_mhl(
     if entries.is_empty() {
         return Ok(None);
     }
-    let dt: DateTime<Utc> = started_at.into();
+    let dt: DateTime<Local> = started_at.into();
     let stem = dt.format("%Y%m%d_%H%M%S").to_string();
-    let mut path = destination.join(format!("{stem}.mhl"));
-    let mut counter = 2;
-    while path.exists() {
-        path = destination.join(format!("{stem}_{counter}.mhl"));
-        counter += 1;
-    }
-    crate::atomic_file::write_atomic(
-        &path,
-        render_mhl(entries, started_at, finished_at).as_bytes(),
-    )?;
-    Ok(Some(path))
+    let xml = render_mhl(entries, started_at, finished_at);
+    write_new_mhl(destination, &stem, &xml).map(Some)
 }
 
-/// One `<hash>` record read back out of an MHL document. `checksum`/`algorithm`
-/// are `None` for a `<null/>` choice (a Transfer-mode entry) or for a hash tag
-/// this build doesn't recognize (e.g. `sha256`/`c4` written by another tool) --
-/// such an entry is still returned so its file/size can be checked, just
-/// without a checksum to reuse or re-verify.
+/// One `<hash>` record read back out of an MHL document. `hashes` is empty for
+/// a `<null/>` choice (a Transfer-mode entry) or when this build recognizes
+/// none of the hash tags (e.g. `sha256` written by another tool) -- such an
+/// entry is still returned so its file/size can be checked, just without a
+/// checksum to reuse or re-verify.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedMhlEntry {
     pub relative_path: String,
-    pub size: u64,
+    /// `None` when the document records no readable size (optional in ASC MHL).
+    pub size: Option<u64>,
     pub modified: SystemTime,
-    pub checksum: Option<String>,
-    pub algorithm: Option<ChecksumAlgorithm>,
+    /// Every recognized hash, in document order.
+    pub hashes: Vec<(ChecksumAlgorithm, String)>,
+    /// ASC MHL stores a mismatching file's new hash with `action="failed"`.
+    /// That hash is left out of `hashes`: the file matching it proves damage.
+    pub recorded_as_failed: bool,
 }
 
 fn algorithm_for_hash_tag(tag: &str) -> Option<ChecksumAlgorithm> {
@@ -239,14 +265,18 @@ fn algorithm_for_hash_tag(tag: &str) -> Option<ChecksumAlgorithm> {
 }
 
 fn parse_iso8601(s: &str) -> Option<SystemTime> {
-    DateTime::parse_from_rfc3339(s).ok().map(|dt| dt.into())
+    DateTime::parse_from_rfc3339(s.trim())
+        .ok()
+        .map(|dt| dt.into())
 }
 
 /// Parses a legacy MHL v1.1 document (as written by [`render_mhl`], or by any
 /// other tool using the same `mediahashlist.org` schema) back into its file
 /// entries. Elements this build doesn't recognize are skipped rather than
 /// failing the whole document, matching this codebase's graceful-degradation
-/// stance on external/legacy formats.
+/// stance on external/legacy formats. A document whose root element is never
+/// closed is an error: it was cut short, and the lost entries would otherwise
+/// go unnoticed.
 pub fn parse_mhl(xml: &str) -> quick_xml::Result<Vec<ParsedMhlEntry>> {
     // Trimming is deliberately left off: indentation whitespace between
     // sibling elements is already skipped below (`current_tag` is `None`
@@ -258,9 +288,10 @@ pub fn parse_mhl(xml: &str) -> quick_xml::Result<Vec<ParsedMhlEntry>> {
     let mut reader = Reader::from_str(xml);
 
     let mut entries = Vec::new();
+    let mut depth = 0usize;
+    let mut root_closed = false;
     let mut in_hash = false;
     let mut current_tag: Option<String> = None;
-    let mut current_path_attributes: Option<(u64, SystemTime)> = None;
     // Text content accumulates across `Text` and `GeneralRef` events -- since
     // quick-xml 0.41 splits an entity reference like `&lt;` out of the
     // surrounding text into its own event, a single element's content can
@@ -269,41 +300,45 @@ pub fn parse_mhl(xml: &str) -> quick_xml::Result<Vec<ParsedMhlEntry>> {
     let mut file: Option<String> = None;
     let mut size: Option<u64> = None;
     let mut modified: Option<SystemTime> = None;
-    let mut checksum: Option<String> = None;
-    let mut algorithm: Option<ChecksumAlgorithm> = None;
+    let mut hashes: Vec<(ChecksumAlgorithm, String)> = Vec::new();
+    let mut recorded_as_failed = false;
+    let mut current_failed = false;
 
     loop {
         match reader.read_event()? {
+            // quick-xml reports the end of a truncated document as a plain Eof.
+            Event::Eof if !root_closed => {
+                return Err(IllFormedError::MissingEndTag("hashlist".to_string()).into())
+            }
             Event::Eof => break,
+            Event::Empty(_) => root_closed |= depth == 0,
             Event::Start(e) => {
+                depth += 1;
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 if name == "hash" {
                     in_hash = true;
                     file = None;
                     size = None;
                     modified = None;
-                    checksum = None;
-                    algorithm = None;
+                    hashes.clear();
+                    recorded_as_failed = false;
                 } else if in_hash {
                     current_tag = Some(name.clone());
                     current_text.clear();
-                    if name == "path" {
-                        let mut path_size = None;
-                        let mut path_modified = None;
-                        for attribute in e.attributes().flatten() {
-                            match attribute.key.as_ref() {
-                                b"size" => {
-                                    path_size =
-                                        String::from_utf8_lossy(&attribute.value).parse().ok()
-                                }
-                                b"lastmodificationdate" => {
-                                    path_modified =
-                                        parse_iso8601(&String::from_utf8_lossy(&attribute.value))
-                                }
-                                _ => {}
+                    current_failed = false;
+                    for attribute in e.attributes().flatten() {
+                        let value = String::from_utf8_lossy(&attribute.value);
+                        match attribute.key.as_ref() {
+                            b"size" if name == "path" => size = value.trim().parse().ok(),
+                            b"lastmodificationdate" if name == "path" => {
+                                modified = parse_iso8601(&value)
                             }
+                            b"action" if value.trim() == "failed" => {
+                                current_failed = true;
+                                recorded_as_failed = true;
+                            }
+                            _ => {}
                         }
-                        current_path_attributes = path_size.zip(path_modified);
                     }
                 }
             }
@@ -331,39 +366,32 @@ pub fn parse_mhl(xml: &str) -> quick_xml::Result<Vec<ParsedMhlEntry>> {
                 }
             }
             Event::End(e) => {
+                depth = depth.saturating_sub(1);
+                root_closed |= depth == 0;
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 if name == "hash" {
                     in_hash = false;
-                    // The date is optional in other tools' MHLs. Without it the
-                    // entry is still verified by size and hash; the epoch only
-                    // stops its checksum being reused for a "unchanged" file.
-                    let modified = modified.take().unwrap_or(SystemTime::UNIX_EPOCH);
-                    if let (Some(relative_path), Some(size)) = (file.take(), size.take()) {
-                        entries.push(ParsedMhlEntry {
-                            relative_path,
-                            size,
-                            modified,
-                            checksum: checksum.take(),
-                            algorithm: algorithm.take(),
-                        });
-                    }
+                    // Other tools may leave out the date or size, but every record
+                    // stays in the list: a dropped one would never be verified.
+                    // The epoch only stops a checksum being reused for an
+                    // "unchanged" file.
+                    entries.push(ParsedMhlEntry {
+                        relative_path: file.take().unwrap_or_default(),
+                        size: size.take(),
+                        modified: modified.take().unwrap_or(SystemTime::UNIX_EPOCH),
+                        hashes: std::mem::take(&mut hashes),
+                        recorded_as_failed,
+                    });
                 } else if in_hash {
                     match name.as_str() {
-                        "file" => file = Some(std::mem::take(&mut current_text)),
-                        "path" => {
-                            file = Some(std::mem::take(&mut current_text));
-                            if let Some((path_size, path_modified)) = current_path_attributes.take()
-                            {
-                                size = Some(path_size);
-                                modified = Some(path_modified);
-                            }
-                        }
-                        "size" => size = current_text.parse().ok(),
+                        "file" | "path" => file = Some(std::mem::take(&mut current_text)),
+                        "size" => size = current_text.trim().parse().ok(),
                         "lastmodificationdate" => modified = parse_iso8601(&current_text),
                         other => {
                             if let Some(algo) = algorithm_for_hash_tag(other) {
-                                algorithm = Some(algo);
-                                checksum = Some(std::mem::take(&mut current_text));
+                                if !current_failed {
+                                    hashes.push((algo, current_text.trim().to_string()));
+                                }
                             }
                         }
                     }
@@ -390,12 +418,7 @@ pub fn load_source_mhl_index(source: &Path) -> HashMap<PathBuf, ParsedMhlEntry> 
     };
     for entry in read_dir.filter_map(|e| e.ok()) {
         let path = entry.path();
-        if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("mhl"))
-            != Some(true)
-        {
+        if !is_mhl_file(&path) {
             continue;
         }
         let Ok(xml) = fs::read_to_string(&path) else {
@@ -424,13 +447,17 @@ pub fn reusable_checksum(
     wanted_algorithm: ChecksumAlgorithm,
 ) -> Option<String> {
     let entry = index.get(relative)?;
-    if entry.size != size || !mtimes_close(entry.modified, modified) {
+    if entry.recorded_as_failed
+        || entry.size != Some(size)
+        || !mtimes_close(entry.modified, modified)
+    {
         return None;
     }
-    if entry.algorithm != Some(wanted_algorithm) {
-        return None;
-    }
-    entry.checksum.clone()
+    entry
+        .hashes
+        .iter()
+        .find(|(algorithm, _)| *algorithm == wanted_algorithm)
+        .map(|(_, hash)| hash.clone())
 }
 
 /// Per-file outcome of checking an MHL's recorded entry against the real
@@ -438,17 +465,20 @@ pub fn reusable_checksum(
 #[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum MhlEntryStatus {
-    /// Checksum re-read from disk matches what the MHL recorded.
+    /// Every checksum the MHL recorded matches the file re-read from disk.
     Verified,
-    /// Checksum re-read from disk differs -- the file has changed or been corrupted.
+    /// A checksum re-read from disk differs -- the file has changed or been
+    /// corrupted -- or the MHL itself records the file as failed.
     Mismatch,
     /// No file exists at the recorded relative path anymore.
     Missing,
     /// The file exists but its size no longer matches the MHL (implies content changed).
     SizeMismatch,
-    /// The MHL recorded this file with a `<null/>` hash (a Transfer-mode entry),
-    /// so only its existence and size could be checked, not its content.
+    /// The MHL recorded this file with a `<null/>` hash (a Transfer-mode entry)
+    /// or only hashes this build can't compute, so its content was not checked.
     NoChecksumRecorded,
+    /// The file could not be read, so nothing is known about its content.
+    Unreadable,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -463,16 +493,26 @@ pub struct MhlEntryResult {
 pub struct MhlVerifyReport {
     pub mhl_path: String,
     pub results: Vec<MhlEntryResult>,
+    /// Set when the MHL itself could not be read, so `results` is empty.
+    pub error: Option<String>,
 }
 
-/// Verifies one `.mhl` file's entries against the real files on disk, rooted
-/// at the MHL's own parent directory (matching where [`write_mhl`] always
-/// writes it -- the destination root the MHL describes).
+/// The folder an MHL's paths are relative to: its own (where [`write_mhl`]
+/// writes it), or the one above for an ASC MHL kept in an `ascmhl` folder.
+fn mhl_root(mhl_path: &Path) -> &Path {
+    let folder = mhl_path.parent().unwrap_or_else(|| Path::new(""));
+    match folder.file_name() {
+        Some(name) if name.eq_ignore_ascii_case("ascmhl") => folder.parent().unwrap_or(folder),
+        _ => folder,
+    }
+}
+
+/// Verifies one `.mhl` file's entries against the real files on disk.
 pub fn verify_mhl_file(mhl_path: &Path) -> io::Result<MhlVerifyReport> {
     let xml = fs::read_to_string(mhl_path)?;
     let entries = parse_mhl(&xml)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
-    let root = mhl_path.parent().unwrap_or_else(|| Path::new(""));
+    let root = mhl_root(mhl_path);
 
     let results = entries
         .into_iter()
@@ -488,6 +528,7 @@ pub fn verify_mhl_file(mhl_path: &Path) -> io::Result<MhlVerifyReport> {
     Ok(MhlVerifyReport {
         mhl_path: mhl_path.display().to_string(),
         results,
+        error: None,
     })
 }
 
@@ -503,29 +544,56 @@ fn is_safe_relative_path(path: &Path) -> bool {
 
 fn verify_entry_against_disk(entry: &ParsedMhlEntry, root: &Path) -> MhlEntryStatus {
     let relative = Path::new(&entry.relative_path);
-    if !is_safe_relative_path(relative) {
+    if entry.relative_path.is_empty() || !is_safe_relative_path(relative) {
         return MhlEntryStatus::Missing;
     }
-    let absolute = match crate::path_safety::safe_destination(root, relative) {
-        Ok(path) => path,
-        Err(_) => return MhlEntryStatus::Missing,
+    let meta = crate::path_safety::safe_destination(root, relative)
+        .and_then(|absolute| fs::metadata(&absolute).map(|meta| (absolute, meta)));
+    let (absolute, meta) = match meta {
+        Ok(found) => found,
+        // A link in the path is refused by `path_safety` itself, not by the OS.
+        Err(err)
+            if err.raw_os_error().is_none()
+                || matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+        {
+            return MhlEntryStatus::Missing
+        }
+        Err(_) => return MhlEntryStatus::Unreadable,
     };
-    if crate::path_safety::revalidate_destination(root, &absolute).is_err() {
-        return MhlEntryStatus::Missing;
-    }
-    let Ok(meta) = fs::metadata(&absolute) else {
-        return MhlEntryStatus::Missing;
-    };
-    if meta.len() != entry.size {
+    if entry.size.is_some_and(|size| size != meta.len()) {
         return MhlEntryStatus::SizeMismatch;
     }
-    match (&entry.checksum, entry.algorithm) {
-        (Some(expected), Some(algorithm)) => match checksum::hash_file(&absolute, algorithm) {
-            Ok(actual) if actual.eq_ignore_ascii_case(expected) => MhlEntryStatus::Verified,
-            _ => MhlEntryStatus::Mismatch,
-        },
-        _ => MhlEntryStatus::NoChecksumRecorded,
+    if entry.recorded_as_failed {
+        return MhlEntryStatus::Mismatch;
     }
+    if entry.hashes.is_empty() {
+        return MhlEntryStatus::NoChecksumRecorded;
+    }
+    match matches_all_hashes(&absolute, &entry.hashes) {
+        Ok(true) => MhlEntryStatus::Verified,
+        Ok(false) => MhlEntryStatus::Mismatch,
+        Err(_) => MhlEntryStatus::Unreadable,
+    }
+}
+
+/// Whether the file matches every one of `hashes`, two per read pass.
+fn matches_all_hashes(path: &Path, hashes: &[(ChecksumAlgorithm, String)]) -> io::Result<bool> {
+    for pair in hashes.chunks(2) {
+        let (first, second) = (&pair[0], pair.get(1));
+        let (actual, second_actual) =
+            checksum::hash_file_dual(path, first.0, second.map(|hash| hash.0))?;
+        let second_matches = match (second, second_actual) {
+            (Some((_, expected)), Some(actual)) => actual.eq_ignore_ascii_case(expected),
+            _ => true,
+        };
+        if !actual.eq_ignore_ascii_case(&first.1) || !second_matches {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -567,16 +635,12 @@ pub fn plan_mhl_repair(
         .ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "file is not recorded in the MHL")
         })?;
-    let algorithm = entry
-        .algorithm
+    let (algorithm, expected_checksum) = entry
+        .hashes
+        .first()
+        .cloned()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "MHL entry has no checksum"))?;
-    let expected_checksum = entry
-        .checksum
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "MHL entry has no checksum"))?;
-    let destination = mhl_path
-        .parent()
-        .unwrap_or_else(|| Path::new(""))
-        .join(relative_path);
+    let destination = mhl_root(mhl_path).join(relative_path);
     let mut seen = std::collections::HashSet::new();
     let mut candidates = Vec::new();
 
@@ -595,20 +659,17 @@ pub fn plan_mhl_repair(
         let Ok(meta) = fs::metadata(&candidate) else {
             continue;
         };
-        if meta.len() != entry.size {
+        if entry.size.is_some_and(|size| size != meta.len()) {
             continue;
         }
         if crate::path_safety::revalidate_destination(root, &candidate).is_err() {
             continue;
         }
-        let Ok(actual) = checksum::hash_file(&candidate, algorithm) else {
-            continue;
-        };
-        if actual.eq_ignore_ascii_case(&expected_checksum) {
+        if matches!(matches_all_hashes(&candidate, &entry.hashes), Ok(true)) {
             candidates.push(RepairCandidate {
                 root: root.display().to_string(),
                 path: candidate.display().to_string(),
-                checksum: actual,
+                checksum: expected_checksum.clone(),
                 algorithm,
             });
         }
@@ -623,12 +684,24 @@ pub fn plan_mhl_repair(
     })
 }
 
+/// Copies with the modified time and flushes to the device, so a repair
+/// reported as verified survives the drive being pulled. `fs::copy` would
+/// also carry over a read-only flag, which blocks the flush on Windows.
+fn copy_and_sync(source: &Path, staging: &Path) -> io::Result<()> {
+    let mut from = fs::File::open(source)?;
+    let mut to = fs::File::create(staging)?;
+    io::copy(&mut from, &mut to)?;
+    if let Ok(modified) = from.metadata().and_then(|meta| meta.modified()) {
+        let _ = to.set_modified(modified);
+    }
+    to.sync_all()
+}
+
 pub fn repair_mhl_entry(
     destination_root: &Path,
     relative_path: &Path,
     source_root: &Path,
-    algorithm: ChecksumAlgorithm,
-    expected_checksum: &str,
+    expected_hashes: &[(ChecksumAlgorithm, String)],
     approved: bool,
 ) -> io::Result<()> {
     if !approved {
@@ -647,8 +720,7 @@ pub fn repair_mhl_entry(
     let source = crate::path_safety::safe_destination(source_root, relative_path)?;
     crate::path_safety::revalidate_destination(source_root, &source)?;
     let destination = crate::path_safety::safe_destination(destination_root, relative_path)?;
-    let actual = checksum::hash_file(&source, algorithm)?;
-    if !actual.eq_ignore_ascii_case(expected_checksum) {
+    if !matches_all_hashes(&source, expected_hashes)? {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "repair source checksum does not match the MHL",
@@ -663,9 +735,8 @@ pub fn repair_mhl_entry(
     staging_name.push(".ofkit-repair");
     let staging = destination.with_file_name(staging_name);
     let result = (|| {
-        fs::copy(&source, &staging)?;
-        let copied = checksum::hash_file(&staging, algorithm)?;
-        if !copied.eq_ignore_ascii_case(expected_checksum) {
+        copy_and_sync(&source, &staging)?;
+        if !matches_all_hashes(&staging, expected_hashes)? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "repaired staging file failed verification",
@@ -726,19 +797,17 @@ pub fn repair_mhl_entry_from_report(
         .ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "file is not recorded in the MHL")
         })?;
-    let algorithm = entry
-        .algorithm
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "MHL entry has no checksum"))?;
-    let expected = entry
-        .checksum
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "MHL entry has no checksum"))?;
-    let destination_root = mhl_path.parent().unwrap_or_else(|| Path::new(""));
+    if entry.hashes.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "MHL entry has no checksum",
+        ));
+    }
     repair_mhl_entry(
-        destination_root,
+        mhl_root(mhl_path),
         relative_path,
         source_root,
-        algorithm,
-        &expected,
+        &entry.hashes,
         approved,
     )?;
     verify_mhl_file(mhl_path)
@@ -746,17 +815,25 @@ pub fn repair_mhl_entry_from_report(
 
 /// Finds every `.mhl` file directly inside `folder` and verifies each one
 /// independently -- the "verify all MHLs on this drive/folder" batch action.
+/// One that can't be read gets a report with `error` set, not an early return.
 pub fn verify_mhls_in_folder(folder: &Path) -> io::Result<Vec<MhlVerifyReport>> {
+    let failed = |path: &Path, err: io::Error| MhlVerifyReport {
+        mhl_path: path.display().to_string(),
+        results: Vec::new(),
+        error: Some(err.to_string()),
+    };
     let mut reports = Vec::new();
-    for entry in fs::read_dir(folder)?.filter_map(|e| e.ok()) {
-        let path = entry.path();
-        if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("mhl"))
-            == Some(true)
-        {
-            reports.push(verify_mhl_file(&path)?);
+    for entry in fs::read_dir(folder)? {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            // The listing can't continue past this, so later MHLs are unknown.
+            Err(err) => {
+                reports.push(failed(folder, err));
+                break;
+            }
+        };
+        if is_mhl_file(&path) {
+            reports.push(verify_mhl_file(&path).unwrap_or_else(|err| failed(&path, err)));
         }
     }
     Ok(reports)
@@ -888,8 +965,14 @@ mod tests {
         let entries = parse_mhl(xml).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].relative_path, "clip.mov");
-        assert_eq!(entries[0].size, 5);
-        assert_eq!(entries[0].algorithm, Some(ChecksumAlgorithm::Xxh128));
+        assert_eq!(entries[0].size, Some(5));
+        assert_eq!(
+            entries[0].hashes,
+            [(
+                ChecksumAlgorithm::Xxh128,
+                "99aa06d3014798d86001c324468d497f".to_string()
+            )]
+        );
     }
 
     #[test]
@@ -1029,16 +1112,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir_all(dir.path().join("CLIP")).unwrap();
 
-        let written = write_per_file_mhls(
+        let failed = write_per_file_mhls(
             dir.path(),
             &[sample_entry()],
             SystemTime::UNIX_EPOCH,
             SystemTime::UNIX_EPOCH,
         );
 
-        assert_eq!(written.len(), 1);
-        assert_eq!(written[0], dir.path().join("CLIP").join("C0001.MP4.mhl"));
-        let contents = fs::read_to_string(&written[0]).unwrap();
+        assert!(failed.is_empty());
+        let contents = fs::read_to_string(dir.path().join("CLIP/C0001.MP4.mhl")).unwrap();
         assert_eq!(
             parse_mhl(&contents).unwrap()[0].relative_path,
             "C0001.MP4",
@@ -1054,10 +1136,12 @@ mod tests {
         let parsed = parse_mhl(&xml).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].relative_path, "CLIP/C0001.MP4");
-        assert_eq!(parsed[0].size, 1234);
+        assert_eq!(parsed[0].size, Some(1234));
         assert_eq!(parsed[0].modified, sample_entry().modified);
-        assert_eq!(parsed[0].checksum.as_deref(), Some("0ea03b369a463d9d"));
-        assert_eq!(parsed[0].algorithm, Some(ChecksumAlgorithm::Xxh64));
+        assert_eq!(
+            parsed[0].hashes,
+            [(ChecksumAlgorithm::Xxh64, "0ea03b369a463d9d".to_string())]
+        );
     }
 
     #[test]
@@ -1069,7 +1153,10 @@ mod tests {
 
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].relative_path, "clip.mov");
-        assert_eq!(parsed[0].checksum.as_deref(), Some("abc"));
+        assert_eq!(
+            parsed[0].hashes,
+            [(ChecksumAlgorithm::Md5, "abc".to_string())]
+        );
     }
 
     #[cfg(windows)]
@@ -1099,8 +1186,7 @@ mod tests {
         let xml = render_mhl(&[entry], SystemTime::UNIX_EPOCH, SystemTime::UNIX_EPOCH);
 
         let parsed = parse_mhl(&xml).unwrap();
-        assert_eq!(parsed[0].checksum, None);
-        assert_eq!(parsed[0].algorithm, None);
+        assert!(parsed[0].hashes.is_empty());
     }
 
     #[test]
@@ -1177,10 +1263,13 @@ mod tests {
         fs::write(&outside, b"outside").unwrap();
         let entry = ParsedMhlEntry {
             relative_path: "../outside.bin".to_string(),
-            size: 7,
+            size: Some(7),
             modified: SystemTime::UNIX_EPOCH,
-            checksum: Some(checksum::hash_file(&outside, ChecksumAlgorithm::Xxh64).unwrap()),
-            algorithm: Some(ChecksumAlgorithm::Xxh64),
+            hashes: vec![(
+                ChecksumAlgorithm::Xxh64,
+                checksum::hash_file(&outside, ChecksumAlgorithm::Xxh64).unwrap(),
+            )],
+            recorded_as_failed: false,
         };
 
         assert_eq!(
@@ -1198,18 +1287,16 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&outside).unwrap();
         fs::write(outside.join("clip.mov"), b"outside bytes").unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
-        #[cfg(windows)]
-        std::os::windows::fs::symlink_dir(&outside, root.join("linked")).unwrap();
+        crate::path_safety::link_dir(&outside, &root.join("linked"));
         let entry = ParsedMhlEntry {
             relative_path: "linked/clip.mov".to_string(),
-            size: 13,
+            size: Some(13),
             modified: SystemTime::UNIX_EPOCH,
-            checksum: Some(
+            hashes: vec![(
+                ChecksumAlgorithm::Xxh64,
                 checksum::hash_file(&outside.join("clip.mov"), ChecksumAlgorithm::Xxh64).unwrap(),
-            ),
-            algorithm: Some(ChecksumAlgorithm::Xxh64),
+            )],
+            recorded_as_failed: false,
         };
 
         assert_eq!(
@@ -1229,10 +1316,7 @@ mod tests {
         fs::create_dir_all(&outside).unwrap();
         fs::create_dir_all(&source).unwrap();
         fs::write(outside.join("clip.mov"), b"outside source bytes").unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, source.join("linked")).unwrap();
-        #[cfg(windows)]
-        std::os::windows::fs::symlink_dir(&outside, source.join("linked")).unwrap();
+        crate::path_safety::link_dir(&outside, &source.join("linked"));
         let expected =
             checksum::hash_file(&outside.join("clip.mov"), ChecksumAlgorithm::Xxh64).unwrap();
 
@@ -1240,8 +1324,7 @@ mod tests {
             &destination,
             Path::new("linked/clip.mov"),
             &source,
-            ChecksumAlgorithm::Xxh64,
-            &expected,
+            &[(ChecksumAlgorithm::Xxh64, expected.clone())],
             true,
         )
         .is_err());
@@ -1260,10 +1343,7 @@ mod tests {
         fs::create_dir_all(source.join("linked")).unwrap();
         fs::write(source.join("linked/clip.mov"), b"known good bytes").unwrap();
 
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, destination.join("linked")).unwrap();
-        #[cfg(windows)]
-        std::os::windows::fs::symlink_dir(&outside, destination.join("linked")).unwrap();
+        crate::path_safety::link_dir(&outside, &destination.join("linked"));
 
         let expected =
             checksum::hash_file(&source.join("linked/clip.mov"), ChecksumAlgorithm::Xxh64).unwrap();
@@ -1271,8 +1351,7 @@ mod tests {
             &destination,
             Path::new("linked/clip.mov"),
             &source,
-            ChecksumAlgorithm::Xxh64,
-            &expected,
+            &[(ChecksumAlgorithm::Xxh64, expected.clone())],
             true,
         )
         .is_err());
@@ -1297,8 +1376,7 @@ mod tests {
             destination.path(),
             Path::new("clip.mov"),
             source.path(),
-            ChecksumAlgorithm::Xxh64,
-            &expected,
+            &[(ChecksumAlgorithm::Xxh64, expected.clone())],
             true,
         )
         .unwrap();
@@ -1326,8 +1404,7 @@ mod tests {
             destination.path(),
             Path::new("clip.mov"),
             source.path(),
-            ChecksumAlgorithm::Xxh64,
-            &expected,
+            &[(ChecksumAlgorithm::Xxh64, expected.clone())],
             true,
         )
         .unwrap();
@@ -1355,8 +1432,7 @@ mod tests {
             destination.path(),
             Path::new("clip.mov"),
             source.path(),
-            ChecksumAlgorithm::Xxh64,
-            &expected,
+            &[(ChecksumAlgorithm::Xxh64, expected.clone())],
             false,
         )
         .is_err());
@@ -1555,5 +1631,261 @@ mod tests {
         for report in &reports {
             assert_eq!(report.results[0].status, MhlEntryStatus::Verified);
         }
+    }
+
+    #[test]
+    fn a_truncated_mhl_is_an_error_not_a_shorter_list() {
+        let xml = render_mhl(
+            &[sample_entry(), sample_entry()],
+            SystemTime::UNIX_EPOCH,
+            SystemTime::UNIX_EPOCH,
+        );
+        let between_entries = xml.find("</hash>").unwrap() + "</hash>".len();
+        let inside_text = xml.rfind("C0001").unwrap();
+        for cut in [between_entries, inside_text, xml.find("<hashlist").unwrap()] {
+            assert!(parse_mhl(&xml[..cut]).is_err(), "cut at {cut}");
+        }
+        assert!(parse_mhl(&format!("{}\0\0\0", &xml[..between_entries])).is_err());
+        assert!(parse_mhl("<hashlist/>").unwrap().is_empty());
+    }
+
+    /// Writes `manifest` at `relative_mhl` beside a `clip.mov`, with `{md5}`
+    /// and `{sha1}` replaced by that clip's real hashes, and verifies it.
+    fn verify_clip_against(relative_mhl: &str, manifest: &str) -> Vec<MhlEntryStatus> {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("clip.mov");
+        fs::write(&clip, b"camera footage").unwrap();
+        let hash = |algorithm| checksum::hash_file(&clip, algorithm).unwrap();
+        let mhl_path = dir.path().join(relative_mhl);
+        fs::create_dir_all(mhl_path.parent().unwrap()).unwrap();
+        fs::write(
+            &mhl_path,
+            manifest
+                .replace("{md5}", &hash(ChecksumAlgorithm::Md5))
+                .replace("{sha1}", &hash(ChecksumAlgorithm::Sha1)),
+        )
+        .unwrap();
+        verify_mhl_file(&mhl_path)
+            .unwrap()
+            .results
+            .iter()
+            .map(|result| result.status)
+            .collect()
+    }
+
+    #[test]
+    fn entries_without_a_date_or_size_are_still_verified() {
+        let statuses = verify_clip_against(
+            "card.mhl",
+            "<hashlist>\
+             <hash><path size=\"14\">clip.mov</path><md5>{md5}</md5></hash>\
+             <hash><path>clip.mov</path><md5>{md5}</md5></hash>\
+             <hash><path size=\"99\">clip.mov</path><md5>{md5}</md5></hash>\
+             <hash><file>clip.mov</file><size> 14 </size><md5>\n{md5}\n</md5></hash>\
+             <hash><file>clip.mov</file><md5>00</md5></hash>\
+             <hash><md5>{md5}</md5></hash>\
+             </hashlist>",
+        );
+        assert_eq!(
+            statuses,
+            [
+                MhlEntryStatus::Verified,
+                MhlEntryStatus::Verified,
+                MhlEntryStatus::SizeMismatch,
+                MhlEntryStatus::Verified,
+                MhlEntryStatus::Mismatch,
+                MhlEntryStatus::Missing,
+            ]
+        );
+    }
+
+    #[test]
+    fn every_recorded_hash_must_match() {
+        let statuses = verify_clip_against(
+            "card.mhl",
+            "<hashlist>\
+             <hash><file>clip.mov</file><md5>{md5}</md5><sha1>{sha1}</sha1></hash>\
+             <hash><file>clip.mov</file><md5>00</md5><sha1>{sha1}</sha1></hash>\
+             <hash><file>clip.mov</file><md5>{md5}</md5><sha1>00</sha1></hash>\
+             <hash><file>clip.mov</file><md5>{md5}</md5><sha1>{sha1}</sha1><c4>00</c4></hash>\
+             </hashlist>",
+        );
+        assert_eq!(
+            statuses,
+            [
+                MhlEntryStatus::Verified,
+                MhlEntryStatus::Mismatch,
+                MhlEntryStatus::Mismatch,
+                MhlEntryStatus::Mismatch,
+            ]
+        );
+    }
+
+    #[test]
+    fn the_primary_checksum_is_reused_when_a_legacy_one_follows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut entry = sample_entry();
+        entry.legacy_checksum = Some("d41d8cd98f00b204e9800998ecf8427e".to_string());
+        entry.legacy_algorithm = Some(ChecksumAlgorithm::Md5);
+        write_mhl(
+            dir.path(),
+            &[entry.clone()],
+            SystemTime::now(),
+            SystemTime::now(),
+        )
+        .unwrap();
+        let reuse = |algorithm| {
+            reusable_checksum(
+                &load_source_mhl_index(dir.path()),
+                Path::new("CLIP/C0001.MP4"),
+                entry.size,
+                entry.modified,
+                algorithm,
+            )
+        };
+
+        assert_eq!(reuse(ChecksumAlgorithm::Xxh64), entry.checksum);
+        assert_eq!(reuse(ChecksumAlgorithm::Md5), entry.legacy_checksum);
+        assert_eq!(reuse(ChecksumAlgorithm::Sha1), None);
+    }
+
+    #[test]
+    fn an_asc_mhl_is_resolved_above_its_ascmhl_folder() {
+        let manifest = "<hashlist><hashes><hash><path size=\"14\">clip.mov</path>\
+                        <md5 action=\"original\">{md5}</md5></hash></hashes></hashlist>";
+        assert_eq!(
+            verify_clip_against("ascmhl/0001_card.mhl", manifest),
+            [MhlEntryStatus::Verified]
+        );
+    }
+
+    #[test]
+    fn a_hash_recorded_as_failed_never_verifies() {
+        let manifest = "<hashlist><hash><path>clip.mov</path>\
+                        <md5 action=\"failed\">{md5}</md5></hash>\
+                        <hash><path>clip.mov</path><md5 action=\"failed\">{md5}</md5>\
+                        <sha1 action=\"verified\">{sha1}</sha1></hash></hashlist>";
+        assert_eq!(
+            verify_clip_against("card.mhl", manifest),
+            [MhlEntryStatus::Mismatch, MhlEntryStatus::Mismatch]
+        );
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_read_is_not_called_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        // Opening a folder as a file fails for every user, unlike a permission.
+        fs::create_dir(dir.path().join("clip.mov")).unwrap();
+        let entry = ParsedMhlEntry {
+            relative_path: "clip.mov".to_string(),
+            size: None,
+            modified: SystemTime::UNIX_EPOCH,
+            hashes: vec![(ChecksumAlgorithm::Md5, "00".to_string())],
+            recorded_as_failed: false,
+        };
+        assert_eq!(
+            verify_entry_against_disk(&entry, dir.path()),
+            MhlEntryStatus::Unreadable
+        );
+    }
+
+    #[test]
+    fn per_file_mhls_never_replace_a_copied_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("C0001.MP4.mhl"), b"original evidence").unwrap();
+        let entry_for = |name: &str| MhlFileEntry {
+            relative_path: name.to_string(),
+            ..sample_entry()
+        };
+
+        let failed = write_per_file_mhls(
+            dir.path(),
+            &[
+                entry_for("C0001.MP4"),
+                entry_for("C0001.MP4.mhl"),
+                entry_for("no-such-folder/C0002.MP4"),
+            ],
+            SystemTime::UNIX_EPOCH,
+            SystemTime::UNIX_EPOCH,
+        );
+
+        assert_eq!(failed, [dir.path().join("no-such-folder/C0002.MP4")]);
+        assert_eq!(
+            fs::read(dir.path().join("C0001.MP4.mhl")).unwrap(),
+            b"original evidence"
+        );
+        assert!(dir.path().join("C0001.MP4_2.mhl").is_file());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn the_mhl_is_named_in_local_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        let local: DateTime<Local> = started.into();
+        let path = write_mhl(dir.path(), &[sample_entry()], started, started)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            path.file_name().unwrap().to_string_lossy(),
+            local.format("%Y%m%d_%H%M%S.mhl").to_string()
+        );
+    }
+
+    #[test]
+    fn one_bad_mhl_does_not_stop_the_folder_verify() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("._card.mhl"), [0u8, 5, 0x16, 0xff]).unwrap();
+        fs::write(dir.path().join("a_cut.mhl"), "<hashlist><hash>").unwrap();
+        fs::write(
+            dir.path().join("b_good.mhl"),
+            "<hashlist><hash><file>gone.mov</file><size>1</size></hash></hashlist>",
+        )
+        .unwrap();
+
+        let mut reports = verify_mhls_in_folder(dir.path()).unwrap();
+        reports.sort_by(|a, b| a.mhl_path.cmp(&b.mhl_path));
+
+        assert_eq!(reports.len(), 2);
+        assert!(reports[0].error.is_some() && reports[0].results.is_empty());
+        assert!(reports[1].error.is_none());
+        assert_eq!(reports[1].results[0].status, MhlEntryStatus::Missing);
+    }
+
+    #[test]
+    fn repair_copies_the_modified_time_and_accepts_a_read_only_source() {
+        let destination = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let good = source.path().join("clip.mov");
+        fs::write(&good, b"known good bytes").unwrap();
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&good)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let expected = checksum::hash_file(&good, ChecksumAlgorithm::Xxh64).unwrap();
+        let original_permissions = fs::metadata(&good).unwrap().permissions();
+        let mut read_only = original_permissions.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&good, read_only).unwrap();
+
+        let result = repair_mhl_entry(
+            destination.path(),
+            Path::new("clip.mov"),
+            source.path(),
+            &[(ChecksumAlgorithm::Xxh64, expected)],
+            true,
+        );
+        fs::set_permissions(&good, original_permissions).unwrap();
+
+        result.unwrap();
+        let repaired = destination.path().join("clip.mov");
+        assert_eq!(fs::read(&repaired).unwrap(), b"known good bytes");
+        assert!(mtimes_close(
+            fs::metadata(&repaired).unwrap().modified().unwrap(),
+            modified
+        ));
     }
 }

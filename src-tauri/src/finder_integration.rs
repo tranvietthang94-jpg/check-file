@@ -424,7 +424,14 @@ fn rollback_install(
             }
         }
     }
-    for path in [staging, backup] {
+    // A failed restore leaves the only copy of the old workflow in the backup.
+    let backup = if errors.is_empty() {
+        Some(backup)
+    } else {
+        errors.push(format!("previous workflows kept in {}", backup.display()));
+        None
+    };
+    for path in [Some(staging), backup].into_iter().flatten() {
         if let Err(error) = remove_path_if_exists(path) {
             errors.push(format!("remove {}: {error}", path.display()));
         }
@@ -508,7 +515,7 @@ pub fn install_finder_integration_for_current_user(
         &current_executable()?,
         true,
     )?;
-    append_refresh_guidance(&mut status, refresh_services_cache());
+    status.message = refresh_services_cache();
     Ok(status)
 }
 
@@ -526,7 +533,8 @@ pub fn uninstall_finder_integration_for_current_user(
 ) -> Result<FinderIntegrationStatus, FinderIntegrationError> {
     let executable = current_executable()?;
     let mut status = uninstall_at(&services_root_for_current_user()?, &executable, true)?;
-    append_refresh_guidance(&mut status, refresh_services_cache());
+    // Replaces "workflow is missing", which is what was asked for here.
+    status.message = refresh_services_cache();
     Ok(status)
 }
 
@@ -564,18 +572,8 @@ fn refresh_services_cache() -> Option<String> {
             .status()
             .is_ok_and(|status| status.success());
     (!refreshed).then(|| {
-        "Quick Actions are installed, but macOS did not refresh the Services cache. Relaunch Finder or log out and back in if the menu does not update.".to_owned()
+        "macOS chưa làm mới menu Services. Nếu menu chưa cập nhật, hãy mở lại Finder hoặc đăng xuất rồi đăng nhập lại.".to_owned()
     })
-}
-
-#[cfg(target_os = "macos")]
-fn append_refresh_guidance(status: &mut FinderIntegrationStatus, guidance: Option<String>) {
-    if let Some(guidance) = guidance {
-        status.message = Some(match status.message.take() {
-            Some(message) => format!("{message}; {guidance}"),
-            None => guidance,
-        });
-    }
 }
 
 #[tauri::command]
@@ -1073,6 +1071,30 @@ mod tests {
         let rolled_back = status_at(&services, old_executable, false).unwrap();
         assert!(rolled_back.healthy);
         assert_eq!(rolled_back.matching_workflows, 4);
+    }
+
+    #[test]
+    fn rollback_keeps_the_backup_when_a_previous_workflow_cannot_be_restored() {
+        let temp = tempdir().unwrap();
+        let name = "OffloadKit Copy.workflow";
+        let backup = temp.path().join("backup");
+        let staging = temp.path().join("staging");
+        std::fs::create_dir_all(backup.join(name)).unwrap();
+        std::fs::write(backup.join(name).join("old"), "previous").unwrap();
+        std::fs::create_dir(&staging).unwrap();
+        // Something in the way that this rollback did not install.
+        std::fs::create_dir(temp.path().join(name)).unwrap();
+        std::fs::write(temp.path().join(name).join("blocker"), "other").unwrap();
+
+        let error =
+            super::rollback_install(temp.path(), &staging, &backup, &[], &[name]).unwrap_err();
+
+        assert!(error.to_string().contains("previous workflows kept in"));
+        assert_eq!(
+            std::fs::read_to_string(backup.join(name).join("old")).unwrap(),
+            "previous"
+        );
+        assert!(!staging.exists());
     }
 
     fn assert_xml(xml: &str) {
