@@ -19,6 +19,7 @@ import {
   startMediaScan,
   startTransferGroup,
   explorerFrontendReady,
+  installExplorerIntegration,
 } from "./lib/tauri";
 import { useDisksStore } from "./state/disksStore";
 import { useTransfersStore } from "./state/transfersStore";
@@ -186,6 +187,23 @@ function App() {
     autoContinueOnBrokenMedia: organizeAutoContinueOnBrokenMedia,
     forceUnderscores: organizeForceUnderscores,
   };
+
+  // First launch on Windows: add the Explorer right-click menu once. The flag
+  // keeps a later uninstall from Preferences from being undone on next start.
+  // Release builds only, so `tauri dev` never registers target\debug's exe.
+  useEffect(() => {
+    const key = "offloadkit-explorer-auto-installed-v1";
+    if (
+      !import.meta.env.PROD ||
+      !navigator.userAgent.includes("Windows") ||
+      localStorage.getItem(key)
+    ) {
+      return;
+    }
+    installExplorerIntegration()
+      .then(() => localStorage.setItem(key, "1"))
+      .catch(console.error);
+  }, []);
 
   useEffect(() => {
     function handleShortcut(event: KeyboardEvent) {
