@@ -40,6 +40,11 @@ test.describe("macOS Finder preference", () => {
         matchingWorkflows: 4,
       };
       let status = disabled;
+      // Install and uninstall stay pending until the test releases them, so the
+      // "disabled while working" assertion cannot lose a race against a timer.
+      let release = () => {};
+      const gate = () => new Promise<void>((resolve) => (release = resolve));
+      (window as Window & { __releaseFinder?: () => void }).__releaseFinder = () => release();
       (window as Window & {
         __OFFLOADKIT_TEST_FINDER_INTEGRATION__?: {
           status: () => Promise<typeof disabled>;
@@ -49,12 +54,12 @@ test.describe("macOS Finder preference", () => {
       }).__OFFLOADKIT_TEST_FINDER_INTEGRATION__ = {
         status: async () => status,
         install: async () => {
-          await new Promise((resolve) => setTimeout(resolve, 100));
+          await gate();
           status = enabled;
           return status;
         },
         uninstall: async () => {
-          await new Promise((resolve) => setTimeout(resolve, 100));
+          await gate();
           status = disabled;
           return status;
         },
@@ -72,11 +77,13 @@ test.describe("macOS Finder preference", () => {
 
     await toggle.check();
     await expect(toggle).toBeDisabled();
+    await page.evaluate(() => (window as Window & { __releaseFinder?: () => void }).__releaseFinder?.());
     await expect(toggle).toBeChecked();
     await expect(page.getByRole("status")).toContainText("Đã bật Finder Quick Actions");
 
     await toggle.uncheck();
     await expect(toggle).toBeDisabled();
+    await page.evaluate(() => (window as Window & { __releaseFinder?: () => void }).__releaseFinder?.());
     await expect(toggle).not.toBeChecked();
     await expect(page.getByRole("status")).toContainText("Đã tắt Finder Quick Actions");
   });
